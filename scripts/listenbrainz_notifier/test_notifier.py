@@ -174,6 +174,79 @@ class TestTelegramSender(unittest.TestCase):
         self.assertIn("https://music.youtube.com/watch?v=12345", msgs[0])
         self.assertIn("<b>Bob Marley</b> — <b>Exodus</b>", msgs[0])
 
+    @patch("requests.post")
+    def test_send_notification_standard_html(self, mock_post):
+        mock_resp = MagicMock()
+        mock_resp.ok = True
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {"ok": True}
+        mock_post.return_value = mock_resp
+
+        res = ResolutionResult(
+            albums=[
+                ResolvedAlbum(
+                    url="https://music.youtube.com/playlist?list=OLAK5uy_test1",
+                    album_name="Exodus",
+                    artist_name="Bob Marley",
+                    tracks=["Three Little Birds"],
+                ),
+                ResolvedAlbum(
+                    url="https://music.youtube.com/playlist?list=OLAK5uy_test2",
+                    album_name="Partial Alb",
+                    artist_name="Artist 2",
+                    tracks=["Track A"],
+                    is_partial=True,
+                ),
+            ],
+            tracks=[
+                ResolvedTrack(
+                    url="https://music.youtube.com/watch?v=12345",
+                    title="Some Single",
+                    artist="Some Artist",
+                )
+            ],
+            total_batches=2,
+            batch_number=1,
+        )
+
+        ok = self.sender_bq.send_notification("Daily Jams", res)
+        self.assertTrue(ok)
+        self.assertTrue(mock_post.called)
+        sent_payload = mock_post.call_args[1].get("json") or {}
+        text = sent_payload.get("text", "")
+        self.assertIn("🎧 <b>ListenBrainz — Daily Jams (Lote 1/2)</b>", text)
+        self.assertIn("💿 <b>Álbumes prioritarios (2 en este lote):</b>", text)
+        self.assertIn("• 💿 <b>Bob Marley</b> — <b>Exodus</b> (<i>Three Little Birds</i>)", text)
+        self.assertIn("• 💿 <b>Artist 2</b> — <b>Partial Alb</b> <i>(Parcial: falta <i>Track A</i>)</i>", text)
+        self.assertIn("• 🎵 <b>Some Artist</b> — <i>Some Single</i> [Single]", text)
+        self.assertIn("<blockquote expandable>", text)
+        self.assertIn("https://music.youtube.com/playlist?list=OLAK5uy_test1", text)
+        self.assertIn("💡 <i>Siguiente lote:</i> <code>/sync Daily Jams lote 2</code>", text)
+
+    @patch("requests.post")
+    def test_send_notification_with_thread_id(self, mock_post):
+        mock_resp = MagicMock()
+        mock_resp.ok = True
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {"ok": True}
+        mock_post.return_value = mock_resp
+
+        res = ResolutionResult(
+            albums=[
+                ResolvedAlbum(
+                    url="https://music.youtube.com/playlist?list=OLAK5uy_test1",
+                    album_name="Exodus",
+                    artist_name="Bob Marley",
+                    tracks=["Song 1"],
+                )
+            ],
+        )
+
+        ok = self.sender_bq.send_notification("Daily Jams", res, thread_id="999")
+        self.assertTrue(ok)
+        sent_payload = mock_post.call_args[1].get("json") or {}
+        self.assertEqual(sent_payload.get("message_thread_id"), "999")
+
 
 class TestStateTracker(unittest.TestCase):
 
@@ -729,6 +802,91 @@ class TestNavidromeClient(unittest.TestCase):
         best = self.client.find_album_match("x (Deluxe Edition)", "Ed Sheeran")
         self.assertIsNotNone(best)
         self.assertEqual(best["id"], "alb_x_deluxe")
+
+    def test_connection_pooling_and_session(self):
+        self.assertIsNotNone(self.client.session)
+        adapter_http = self.client.session.adapters.get("http://")
+        adapter_https = self.client.session.adapters.get("https://")
+        self.assertIsNotNone(adapter_http)
+        self.assertIsNotNone(adapter_https)
+
+    @patch("requests.get")
+    def test_ttl_cache_search_songs(self, mock_get):
+        mock_resp = MagicMock()
+        mock_resp.json.return_value = {
+            "subsonic-response": {
+                "status": "ok",
+                "searchResult3": {
+                    "song": [{"id": "s1", "title": "Song 1", "artist": "Artist 1"}]
+                }
+            }
+        }
+        mock_get.return_value = mock_resp
+
+        # First call: network hit
+        res1 = self.client.search_songs("query1", count=10)
+        self.assertEqual(len(res1), 1)
+        self.assertEqual(mock_get.call_count, 1)
+
+        # Second call: in-memory cache hit (no new network call)
+        res2 = self.client.search_songs("query1", count=10)
+        self.assertEqual(len(res2), 1)
+        self.assertEqual(mock_get.call_count, 1)
+
+        # Clear cache: next call must trigger network again
+        self.client.clear_cache()
+        res3 = self.client.search_songs("query1", count=10)
+        self.assertEqual(len(res3), 1)
+        self.assertEqual(mock_get.call_count, 2)
+
+    def test_find_best_match_early_exit_single_query(self):
+        # When first targeted query matches with high confidence, only 1 search query must be made
+        mock_search = MagicMock(return_value=[
+            {
+                "id": "song_exact",
+                "title": "Shape of You",
+                "artist": "Ed Sheeran",
+                "album": "Divide",
+            }
+        ])
+        self.client.search_songs = mock_search
+
+        match = self.client.find_best_match("Shape of You", "Ed Sheeran")
+        self.assertIsNotNone(match)
+        self.assertEqual(match["id"], "song_exact")
+        # Assert only 1 search query was performed (short-circuit / early exit!)
+        self.assertEqual(mock_search.call_count, 1)
+
+    def test_find_all_album_matches_early_exit(self):
+        mock_search = MagicMock(return_value=[
+            {
+                "id": "alb_divide",
+                "name": "Divide",
+                "artist": "Ed Sheeran",
+                "songCount": 16,
+            }
+        ])
+        self.client.search_albums = mock_search
+
+        matches = self.client.find_all_album_matches("Divide", "Ed Sheeran")
+        self.assertEqual(len(matches), 1)
+        self.assertEqual(matches[0]["id"], "alb_divide")
+        # First query clean_album matched with artist; remaining queries short-circuited
+        self.assertEqual(mock_search.call_count, 1)
+
+    @patch("requests.get")
+    def test_start_scan_invalidates_cache(self, mock_get):
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {"subsonic-response": {"status": "ok"}}
+        mock_get.return_value = mock_resp
+
+        self.client._cache_songs.set(("test", 10), [{"id": "s1"}])
+        self.assertIsNotNone(self.client._cache_songs.get(("test", 10)))
+
+        success = self.client.start_scan()
+        self.assertTrue(success)
+        self.assertIsNone(self.client._cache_songs.get(("test", 10)))
 
 
 class TestMusicDownloader(unittest.TestCase):
@@ -2461,6 +2619,17 @@ class TestPicardEngine(unittest.TestCase):
         self.assertEqual(folder, "General/Daft Punk/[2001] - Discovery/Disco 2")
         self.assertEqual(filename, "02 - Aerodynamic.m4a")
 
+        # 7. Integer date handling
+        folder, filename = PicardEngine.evaluate_naming_script(
+            artist="Suzanne Vega",
+            album="Solitude Standing",
+            title="Luka",
+            date=1987,
+            tracknumber=2,
+        )
+        self.assertEqual(folder, "General/Suzanne Vega/[1987] - Solitude Standing")
+        self.assertEqual(filename, "02 - Luka.m4a")
+
     def test_deduplicator(self):
         import tempfile
         from modules.picard_engine import PicardEngine
@@ -3427,6 +3596,64 @@ class TestPlaylistAligner(unittest.TestCase):
         handler.on_download_incomplete_batch_callback("123", None, 101, "5")
         mock_queue.enqueue.assert_called_once()
         mock_listener.edit_message_text.assert_called_once()
+
+    def test_limit_incompletos_state_and_commands(self):
+        from handlers.system import SystemHandler
+        from modules.state import StateTracker
+        from modules.telegram.dispatcher import dispatch_update
+
+        tracker = StateTracker(state_file=Path(tempfile.mktemp(suffix=".json")))
+        self.assertEqual(tracker.get_incomplete_limit(default_limit=15), 15)
+        tracker.set_incomplete_limit(25)
+        self.assertEqual(tracker.get_incomplete_limit(), 25)
+
+        mock_queue = MagicMock()
+        mock_nav = MagicMock()
+        mock_listener = MagicMock()
+        handler = SystemHandler(
+            state_tracker=tracker,
+            download_queue=mock_queue,
+            navidrome=mock_nav,
+            discoverer=MagicMock(),
+            target_names=set(),
+            default_max_albums=10,
+            daemon_interval=30,
+            nav_url="https://mock.nav",
+            download_music_dir="/downloads",
+            library_music_dir="/music",
+        )
+        handler.set_listener(mock_listener)
+
+        # 1. Query current limit
+        resp = handler.on_limit_incompletos_command("")
+        self.assertIn("25</b> álbumes", resp)
+
+        # 2. Set new limit
+        resp_set = handler.on_limit_incompletos_command("30")
+        self.assertIn("30</b> álbumes", resp_set)
+        self.assertEqual(tracker.get_incomplete_limit(), 30)
+
+        # 3. Invalid inputs
+        resp_err = handler.on_limit_incompletos_command("abc")
+        self.assertIn("❌", resp_err)
+        resp_bound = handler.on_limit_incompletos_command("100")
+        self.assertIn("❌", resp_bound)
+
+        # 4. Delegation via /limit incompletos 20
+        resp_deleg = handler.on_limit_command("incompletos 20")
+        self.assertIn("20</b> álbumes", resp_deleg)
+        self.assertEqual(tracker.get_incomplete_limit(), 20)
+
+        # 5. Dispatching via /limit_incompletos
+        mock_bot_listener = MagicMock()
+        mock_bot_listener.authorized_chat_ids = {"123"}
+        mock_bot_listener.on_limit_incompletos_command.return_value = "OK"
+        update_limit_inc = {
+            "message": {"chat": {"id": 123}, "text": "/limit_incompletos 25", "message_id": 99}
+        }
+        dispatch_update(mock_bot_listener, update_limit_inc)
+        mock_bot_listener.on_limit_incompletos_command.assert_called_once_with("25")
+        mock_bot_listener.send_reply.assert_called_once_with("123", "OK", None)
 
 
 if __name__ == "__main__":

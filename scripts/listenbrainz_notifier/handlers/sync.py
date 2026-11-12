@@ -351,7 +351,7 @@ class SyncHandler:
                 rich_summary = {"blocks": rich_blocks}
                 fallback_markup = {
                     "inline_keyboard": [
-                        [{"text": f"⚡ Descargar Todas las Canciones ({tot_rem})", "callback_data": dl_cb, "style": "success"}]
+                        [{"text": f"⚡ Descargar Todas las Canciones ({tot_rem})", "callback_data": dl_cb}]
                     ]
                 }
                 self.listener.send_reply(

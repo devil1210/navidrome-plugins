@@ -312,13 +312,45 @@ def send_album_rich_notification(
                     dur_str = format_duration(total_duration_sec)
                     dur_line = f"🕒 <b>Duración:</b> {dur_str}\n" if dur_str else ""
                     link_line = f"\n<a href=\"{nav_url}\">🌐 Escuchar en Navidrome</a>" if nav_url else ""
-                    caption = (
+
+                    base_caption = (
                         f"📚 <b>{html.escape(album_name)}</b>\n"
                         f"👤 <b>{html.escape(album_artist)}</b>\n\n"
                         f"📅 <b>Año:</b> {year or 'N/A'} | 📦 <b>Género:</b> {genre or 'N/A'}\n"
                         f"💿 <b>Discos:</b> {disc_count} | 🔢 <b>Canciones:</b> {song_count}\n"
-                        f"{dur_line}{link_line}"
+                        f"{dur_line}"
                     )
+
+                    song_lines = []
+                    for s in songs:
+                        trk = s.get("track", 0)
+                        trk_pfx = f"{trk:02d}. " if trk > 0 else "• "
+                        song_lines.append(f"{trk_pfx}{html.escape(s.get('title', ''))}")
+
+                    full_caption = base_caption
+                    if song_lines:
+                        songs_block = "\n\n🎵 <b>Canciones:</b>\n<blockquote expandable>\n" + "\n".join(song_lines) + "\n</blockquote>"
+                        if len(base_caption + songs_block + link_line) <= 1024:
+                            full_caption = base_caption + songs_block + link_line
+                        else:
+                            trimmed_lines = []
+                            for sl in song_lines:
+                                candidate = "\n\n🎵 <b>Canciones:</b>\n<blockquote expandable>\n" + "\n".join(trimmed_lines + [sl, f"• ... y más"]) + "\n</blockquote>"
+                                if len(base_caption + candidate + link_line) > 1024:
+                                    break
+                                trimmed_lines.append(sl)
+                            if trimmed_lines:
+                                rem = len(song_lines) - len(trimmed_lines)
+                                block_text = "\n".join(trimmed_lines)
+                                if rem > 0:
+                                    block_text += f"\n• ... y {rem} más"
+                                full_caption = base_caption + f"\n\n🎵 <b>Canciones:</b>\n<blockquote expandable>\n{block_text}\n</blockquote>" + link_line
+                            else:
+                                full_caption = base_caption + link_line
+                    else:
+                        full_caption = base_caption + link_line
+
+                    caption = full_caption
                     photo_url = f"https://api.telegram.org/bot{token}/sendPhoto"
                     photo_data = {"chat_id": tgt.chat_id, "caption": caption, "parse_mode": "HTML"}
                     if effective_tid:
@@ -334,11 +366,26 @@ def send_album_rich_notification(
                     logger.error("Error en fallback sendPhoto: %s", pe)
 
             if not fallback_sent:
+                dur_str = format_duration(total_duration_sec)
+                dur_line = f"🕒 <b>Duración:</b> {dur_str}\n" if dur_str else ""
+                link_line = f"\n<a href=\"{nav_url}\">🌐 Escuchar en Navidrome</a>" if nav_url else ""
+                song_lines = []
+                for s in songs:
+                    trk = s.get("track", 0)
+                    trk_pfx = f"{trk:02d}. " if trk > 0 else "• "
+                    song_lines.append(f"{trk_pfx}{html.escape(s.get('title', ''))}")
+                songs_block = f"\n\n🎵 <b>Canciones:</b>\n<blockquote expandable>\n" + "\n".join(song_lines) + "\n</blockquote>" if song_lines else ""
+                text_msg = (
+                    f"📚 <b>{html.escape(album_name)}</b>\n"
+                    f"👤 <b>{html.escape(album_artist)}</b>\n\n"
+                    f"📅 <b>Año:</b> {year or 'N/A'} | 📦 <b>Género:</b> {genre or 'N/A'}\n"
+                    f"💿 <b>Discos:</b> {disc_count} | 🔢 <b>Canciones:</b> {song_count}\n"
+                    f"{dur_line}{songs_block}{link_line}\n"
+                    f"✨ <i>Álbum completo descargado.</i>"
+                )
                 queue._send_reply(
                     tgt.chat_id,
-                    f"📚 <b>{html.escape(album_name)}</b>\n"
-                    f"👤 <b>{html.escape(album_artist)}</b>\n"
-                    f"✨ <i>Álbum completo descargado ({song_count} canciones).</i>",
+                    text_msg,
                     effective_tid,
                 )
             all_ok = False
