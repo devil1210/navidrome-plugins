@@ -1960,6 +1960,40 @@ class TestDownloadQueue(unittest.TestCase):
         streamer.finish(success=True)
         mock_listener.edit_message_text.assert_called()
 
+    def test_album_progress_streamer_single_track_fallback(self):
+        queue_manager = MagicMock()
+        queue_manager.bot_token = "12345:TOKEN"
+        queue_manager._build_album_progress_rich_html = DownloadQueue._build_album_progress_rich_html
+        mock_listener = MagicMock()
+        mock_listener.send_rich_message_draft.return_value = True
+        mock_listener.send_reply.return_value = 888
+        queue_manager.listener = mock_listener
+
+        album = ResolvedAlbum(
+            url="https://music.youtube.com/watch?v=123",
+            album_name="Rockaway Beach (Live)",
+            artist_name="Ramones",
+            is_single=True,
+        )
+        streamer = AlbumProgressStreamer(
+            queue=queue_manager,
+            chat_id="12345",
+            thread_id="99",
+            album=album,
+            tracks=[],
+            dest_folder="M:\\dest",
+        )
+        self.assertEqual(len(streamer.tracks), 1)
+        self.assertEqual(streamer.tracks[0]["title"], "Rockaway Beach (Live)")
+        self.assertEqual(streamer.tracks[0]["status"], "downloading")
+
+        streamer.start()
+        self.assertTrue(mock_listener.send_rich_message_draft.called)
+        sent_html = mock_listener.send_rich_message_draft.call_args[1]["rich_message"]["html"]
+        self.assertIn("Rockaway Beach (Live)", sent_html)
+        self.assertIn("⏳", sent_html)
+        self.assertIn("(0/1)", sent_html)
+
 
     @patch("requests.post")
     def test_download_queue_send_album_rich_notification(self, mock_post, tmp_path=Path("./test_q_rich")):

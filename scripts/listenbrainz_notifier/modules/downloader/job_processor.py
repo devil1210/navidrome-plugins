@@ -5,6 +5,7 @@ Job processor for sequential download jobs (albums, tracks, playlists).
 
 import gc
 import logging
+import os
 import re
 import time
 import uuid
@@ -23,11 +24,20 @@ logger = logging.getLogger("listenbrainz_notifier")
 def process_download_job(queue: Any, job: DownloadJob):
     """Executes a single DownloadJob sequentially, tracking progress and updating batch status."""
     chat_id = job.chat_id
+    if not chat_id and queue.listener and getattr(queue.listener, "authorized_chat_ids", None):
+        auth_c = getattr(queue.listener, "authorized_chat_ids")
+        chat_id = list(auth_c)[0] if auth_c else ""
+    elif not chat_id and queue.telegram_sender and getattr(queue.telegram_sender, "targets", None):
+        chat_id = queue.telegram_sender.targets[0].chat_id
+    elif not chat_id:
+        chat_id = os.getenv("TELEGRAM_CHAT_ID", "").split(",")[0].strip()
+
     descargas_thread_id = (
         queue._resolve_topic_thread_id(
             chat_id, "descargas", "📥 Descargas", icon_color=7322096, caller_thread_id=job.thread_id
         )
         or job.thread_id
+        or os.getenv("TELEGRAM_TOPIC_DESCARGAS_ID", None)
     )
     anadidos_thread_id = (
         queue._resolve_topic_thread_id(
@@ -39,7 +49,8 @@ def process_download_job(queue: Any, job: DownloadJob):
 
     total_albums = len(job.albums)
     total_tracks = len(job.tracks)
-    is_single_release = (total_albums == 1 and total_tracks == 0) or (total_albums == 0 and total_tracks == 1)
+    is_incompletes_batch = "Incompletos" in (job.source_desc or "") or "Lote" in (job.title or "")
+    is_single_release = not is_incompletes_batch and ((total_albums == 1 and total_tracks == 0) or (total_albums == 0 and total_tracks == 1))
 
     batch_items: List[Dict[str, Any]] = []
     if not is_single_release:
@@ -195,13 +206,14 @@ def process_download_job(queue: Any, job: DownloadJob):
                 logger.warning("Error obteniendo pistas de Navidrome para álbum '%s': %s", album.album_name, ex)
 
             official_tracks = []
-            if not getattr(album, "is_single", False):
-                try:
-                    official_tracks = queue.downloader.get_album_tracklist(album)
-                except Exception as ex:
-                    logger.warning("Error obteniendo tracklist oficial para '%s': %s", album.album_name, ex)
+            try:
+                official_tracks = queue.downloader.get_album_tracklist(album)
+            except Exception as ex:
+                logger.warning("Error obteniendo tracklist oficial para '%s': %s", album.album_name, ex)
             if not official_tracks:
                 official_tracks = getattr(album, "tracks", []) or []
+            if not official_tracks and getattr(album, "album_name", None):
+                official_tracks = [{"index": 1, "title": album.album_name, "id": ""}]
 
             if official_tracks:
                 nav_titles = [t.get("title", "") for t in nav_tracks]
@@ -225,6 +237,14 @@ def process_download_job(queue: Any, job: DownloadJob):
                     skipped_count += 1
                     if getattr(queue, "state_tracker", None):
                         queue.state_tracker.mark_audited_complete(album.album_name, album.artist_name)
+                        if "Nocturno:" in (job.title or ""):
+                            try:
+                                orig_part = job.title.split("Nocturno:", 1)[1].strip()
+                                if " — " in orig_part:
+                                    o_art, o_alb = orig_part.split(" — ", 1)
+                                    queue.state_tracker.mark_audited_complete(o_alb.strip(), o_art.strip())
+                            except Exception:
+                                pass
                     resolved_titles = [trk.get("title", "") if isinstance(trk, dict) else str(trk) for trk in official_tracks]
                     queue._clean_playlist_for_resolved_items(job, resolved_titles=resolved_titles, album_name=album.album_name)
                     if not is_single_release and idx <= len(batch_items):
@@ -276,8 +296,13 @@ def process_download_job(queue: Any, job: DownloadJob):
                     )
                     streamer.start()
                     queue.downloader.progress_callback = streamer.handle_progress
+                    ok = False
+                    err = "Error desconocido"
                     try:
                         ok, err = queue.downloader.download_album_tracks(album, missing_indices)
+                    except Exception as exc:
+                        logger.error("Excepción al descargar pistas de '%s': %s", album.album_name, exc, exc_info=True)
+                        err = f"Fallo de descarga/disco: {exc}"
                     finally:
                         queue.downloader.progress_callback = None
                         streamer.finish(success=ok, final_note=str(err) if not ok else "")
@@ -309,6 +334,27 @@ def process_download_job(queue: Any, job: DownloadJob):
                                 url=album.url,
                                 reason=str(err),
                             )
+                            orig_name = getattr(album, "original_album_name", None)
+                            if orig_name and orig_name != album.album_name:
+                                queue.state_tracker.record_failed_item(
+                                    name=orig_name,
+                                    artist=album.artist_name,
+                                    url=album.url,
+                                    reason=str(err),
+                                )
+                            if "Nocturno:" in (job.title or ""):
+                                try:
+                                    orig_part = job.title.split("Nocturno:", 1)[1].strip()
+                                    if " — " in orig_part:
+                                        o_art, o_alb = orig_part.split(" — ", 1)
+                                        queue.state_tracker.record_failed_item(
+                                            name=o_alb.strip(),
+                                            artist=o_art.strip(),
+                                            url=album.url,
+                                            reason=str(err),
+                                        )
+                                except Exception:
+                                    pass
                         err_str = str(err).lower()
                         if any(w in err_str for w in ["bloqueo temporal", "bot", "sign in", "confirm you’re not a bot", "video unavailable", "rate-limited"]):
                             queue.consecutive_block_errors += 1
@@ -431,13 +477,14 @@ def process_download_job(queue: Any, job: DownloadJob):
                 disk_has_gaps = True
 
             official_tracks_disk = []
-            if not is_single:
-                try:
-                    official_tracks_disk = queue.downloader.get_album_tracklist(album)
-                except Exception:
-                    official_tracks_disk = []
+            try:
+                official_tracks_disk = queue.downloader.get_album_tracklist(album)
+            except Exception:
+                official_tracks_disk = []
             if not official_tracks_disk:
                 official_tracks_disk = getattr(album, "tracks", []) or []
+            if not official_tracks_disk and getattr(album, "album_name", None):
+                official_tracks_disk = [{"index": 1, "title": album.album_name, "id": ""}]
 
             if official_tracks_disk:
                 missing_disk_indices = []
@@ -489,8 +536,13 @@ def process_download_job(queue: Any, job: DownloadJob):
                     )
                     streamer.start()
                     queue.downloader.progress_callback = streamer.handle_progress
+                    ok = False
+                    err = "Error desconocido"
                     try:
                         ok, err = queue.downloader.download_album_tracks(album, missing_disk_indices)
+                    except Exception as exc:
+                        logger.error("Excepción al descargar pistas de '%s': %s", album.album_name, exc, exc_info=True)
+                        err = f"Fallo de descarga/disco: {exc}"
                     finally:
                         queue.downloader.progress_callback = None
                         streamer.finish(success=ok, final_note=str(err) if not ok else "")
@@ -587,13 +639,14 @@ def process_download_job(queue: Any, job: DownloadJob):
             )
 
         official_tracklist = []
-        if not getattr(album, "is_single", False):
-            try:
-                official_tracklist = queue.downloader.get_album_tracklist(album)
-            except Exception:
-                official_tracklist = []
+        try:
+            official_tracklist = queue.downloader.get_album_tracklist(album)
+        except Exception:
+            official_tracklist = []
         if not official_tracklist:
             official_tracklist = getattr(album, "tracks", []) or []
+        if not official_tracklist and getattr(album, "album_name", None):
+            official_tracklist = [{"index": 1, "title": album.album_name, "id": ""}]
 
         streamer = AlbumProgressStreamer(
             queue=queue,
@@ -606,8 +659,13 @@ def process_download_job(queue: Any, job: DownloadJob):
         )
         streamer.start()
         queue.downloader.progress_callback = streamer.handle_progress
+        success = False
+        err = "Error desconocido"
         try:
             success, err = queue.downloader.download_album(album)
+        except Exception as exc:
+            logger.error("Excepción al descargar álbum '%s': %s", album.album_name, exc, exc_info=True)
+            err = f"Fallo de descarga/disco: {exc}"
         finally:
             queue.downloader.progress_callback = None
             streamer.finish(success=success, final_note=str(err) if not success else "")

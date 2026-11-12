@@ -54,6 +54,12 @@ class AlbumProgressStreamer:
 
         self.tracks: List[Dict[str, Any]] = []
         raw_tracks = tracks or []
+        if not raw_tracks and album:
+            if getattr(album, "tracks", None):
+                raw_tracks = album.tracks
+            elif getattr(album, "album_name", None):
+                raw_tracks = [{"index": 1, "title": album.album_name}]
+
         for idx, trk in enumerate(raw_tracks, 1):
             if isinstance(trk, dict):
                 t_idx = trk.get("index", idx)
@@ -92,6 +98,7 @@ class AlbumProgressStreamer:
         self.draft_supported = True if initial_msg_id is None else False
         self.lock = threading.Lock()
         self.started = False
+        self._last_sent_html: str = ""
 
     def start(self):
         """Sends the initial rich progress draft or message."""
@@ -122,29 +129,18 @@ class AlbumProgressStreamer:
         force = False
 
         with self.lock:
-            # If track list was empty initially, dynamically discover from yt-dlp
-            if not self.tracks and (raw_title or p_idx):
-                n_entries = info.get("n_entries") or info.get("playlist_count") or (p_idx if p_idx else 1)
-                curr_idx = p_idx or 1
-                for i in range(1, max(n_entries, curr_idx) + 1):
+            # Check if yt-dlp reported total playlist count / entries
+            n_entries = info.get("n_entries") or info.get("playlist_count") or (p_idx if p_idx else 1)
+            if n_entries and n_entries > len(self.tracks):
+                for i in range(len(self.tracks) + 1, n_entries + 1):
                     self.tracks.append({
                         "index": i,
-                        "title": raw_title if i == curr_idx else f"Pista {i}",
+                        "title": f"Pista {i}",
                         "status": "pending",
                         "duration": 0,
                         "pct": "",
                     })
-                if self.tracks:
-                    self.tracks[0]["status"] = "downloading"
-            elif p_idx and p_idx > len(self.tracks):
-                for i in range(len(self.tracks) + 1, p_idx + 1):
-                    self.tracks.append({
-                        "index": i,
-                        "title": raw_title if i == p_idx else f"Pista {i}",
-                        "status": "pending",
-                        "duration": 0,
-                        "pct": "",
-                    })
+                force = True
 
             # Match target track
             target_track = None
@@ -161,19 +157,27 @@ class AlbumProgressStreamer:
                         p_idx = t["index"]
                         break
 
+            if not target_track and len(self.tracks) == 1:
+                target_track = self.tracks[0]
+                p_idx = 1
+
             if status == "downloading":
                 if target_track:
-                    target_track["status"] = "downloading"
-                    if raw_title and not target_track["title"].startswith(raw_title[:10]):
+                    if target_track["status"] != "downloading":
+                        target_track["status"] = "downloading"
+                        force = True
+                    if raw_title and (target_track["title"].startswith("Pista ") or target_track["title"] == getattr(self.album, "album_name", "")):
                         target_track["title"] = raw_title
+                        force = True
 
                 # Ensure prior tracks are marked done
                 if p_idx:
                     for t in self.tracks:
                         if t["index"] < p_idx and (self.missing_indices is None or t["index"] in self.missing_indices):
-                            self.completed_indices.add(t["index"])
-                            t["status"] = "done"
-                return
+                            if t["status"] != "done":
+                                self.completed_indices.add(t["index"])
+                                t["status"] = "done"
+                                force = True
 
             elif status == "finished":
                 force = True
@@ -224,6 +228,10 @@ class AlbumProgressStreamer:
                 current_track_title=current_title,
                 dest_folder=self.dest_folder,
             )
+
+        if not force and html_content == self._last_sent_html:
+            return
+        self._last_sent_html = html_content
 
         rich_obj = {"html": html_content}
 
