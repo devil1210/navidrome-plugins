@@ -12,11 +12,24 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 import requests
 
-try:
-    import pykakasi
-    _kakasi_inst = pykakasi.kakasi()
-except ImportError:
-    _kakasi_inst = None
+_kakasi_inst = None
+_kakasi_initialized = False
+
+
+def _has_japanese(text: str) -> bool:
+    return bool(text) and any("\u3040" <= ch <= "\u30ff" or "\u4e00" <= ch <= "\u9faf" for ch in text)
+
+
+def _get_kakasi():
+    global _kakasi_inst, _kakasi_initialized
+    if not _kakasi_initialized:
+        _kakasi_initialized = True
+        try:
+            import pykakasi
+            _kakasi_inst = pykakasi.kakasi()
+        except ImportError:
+            _kakasi_inst = None
+    return _kakasi_inst
 
 logger = logging.getLogger("listenbrainz_notifier")
 
@@ -37,10 +50,13 @@ def normalize_text(s: Optional[str]) -> str:
 
 def romanize_text(text: str) -> str:
     """Converts Japanese kanji/kana to Hepburn romaji if pykakasi is available."""
-    if not text or not _kakasi_inst:
+    if not _has_japanese(text):
+        return text
+    kakasi = _get_kakasi()
+    if not kakasi:
         return text
     try:
-        conv = _kakasi_inst.convert(text)
+        conv = kakasi.convert(text)
         return " ".join([item["hepburn"] for item in conv if item.get("hepburn")])
     except Exception:
         return text
@@ -77,7 +93,7 @@ def tracks_match(
         or (len(norm_ct) >= 4 and norm_ct in norm_ot)
     )
 
-    if not t_match and _kakasi_inst:
+    if not t_match and (_has_japanese(official_title) or _has_japanese(cand_title)):
         rom_ot = normalize_text(romanize_text(official_title))
         rom_ct = normalize_text(romanize_text(cand_title))
         if rom_ot and rom_ct:
@@ -112,7 +128,7 @@ def tracks_match(
         or any(tok in norm_oa for tok in norm_ca.split() if len(tok) >= 3)
     )
 
-    if not a_match and _kakasi_inst:
+    if not a_match and (_has_japanese(official_artist) or _has_japanese(cand_artist)):
         rom_oa = normalize_text(romanize_text(official_artist))
         rom_ca = normalize_text(romanize_text(cand_artist))
         if rom_oa and rom_ca:

@@ -47,14 +47,15 @@ def norm_title(s: str) -> str:
 
 
 def to_romaji(s: str) -> str:
-    kakasi = _get_kakasi()
-    if not kakasi or not s:
+    if not s or not any('\u3040' <= ch <= '\u30ff' or '\u4e00' <= ch <= '\u9faf' for ch in s):
         return s
-    if any('\u3040' <= ch <= '\u30ff' or '\u4e00' <= ch <= '\u9faf' for ch in s):
-        try:
-            return " ".join(x["passport"] for x in kakasi.convert(s)).strip()
-        except Exception:
-            pass
+    kakasi = _get_kakasi()
+    if not kakasi:
+        return s
+    try:
+        return " ".join(x["passport"] for x in kakasi.convert(s)).strip()
+    except Exception:
+        pass
     return s
 
 
@@ -538,6 +539,20 @@ def run_sync(
     Returns (found_count, processed_count).
     """
     logger.info("Checking Navidrome playlists...")
+
+    if enricher and enricher.username and not dry_run:
+        try:
+            from .lbz_archived_syncer import sync_archived_listenbrainz_playlists
+            sync_archived_listenbrainz_playlists(
+                navidrome=navidrome,
+                username=enricher.username,
+                token=enricher.token,
+                target_names=target_names,
+                force=False,
+            )
+        except Exception as e:
+            logger.warning("Error running archived ListenBrainz playlists sync: %s", e)
+
     playlists = navidrome.get_playlists()
     if not playlists:
         logger.info("No playlists returned from Navidrome.")

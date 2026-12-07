@@ -293,9 +293,10 @@ class PicardEngine:
                 result_core = result_core.replace(katakana, f" {eng} ")
         result_core = re.sub(r' {2,}', ' ', result_core).strip()
 
-        # 4. PyKakasi conversion
+        # 4. PyKakasi conversion (lazy-loaded only if Japanese characters are present)
         romaji_core = ""
-        kakasi_inst = _get_kakasi()
+        has_jp = any("\u3040" <= ch <= "\u30ff" or "\u4e00" <= ch <= "\u9faf" for ch in result_core)
+        kakasi_inst = _get_kakasi() if has_jp else None
         if kakasi_inst:
             try:
                 conversion = kakasi_inst.convert(result_core)
@@ -604,7 +605,8 @@ class PicardEngine:
         if re.match(r"^\[\d{4}\]\s*-\s*", album):
             year_album = album
         else:
-            year_str = f"[{date[:4]}] - " if date and len(date) >= 4 else ""
+            date_str = str(date).strip() if date is not None else ""
+            year_str = f"[{date_str[:4]}] - " if len(date_str) >= 4 else ""
             year_album = f"{year_str}{album}"
 
         clean_album_dir = cls.sanitize_path_component(year_album)
@@ -753,7 +755,7 @@ class PicardEngine:
         if MP4 is None or not folder_path.is_dir():
             return
 
-        audio_files = [f for f in folder_path.iterdir() if f.is_file() and f.suffix.lower() == ".m4a"]
+        audio_files = sorted([f for f in folder_path.iterdir() if f.is_file() and f.suffix.lower() == ".m4a"], key=lambda p: p.name)
         if not audio_files:
             return
 
@@ -986,7 +988,7 @@ class PicardEngine:
             return temp_album_dir
 
         # Ensure date is resolved for library bracket naming [YYYY] - Album
-        resolved_date = date
+        resolved_date = str(date).strip() if date is not None and str(date).strip() else None
         if not resolved_date:
             for af in audio_files:
                 try:
@@ -1057,22 +1059,10 @@ class PicardEngine:
         try:
             dest_dir.mkdir(parents=True, exist_ok=True)
 
-            existing_alb_tag = None
-            existing_day_tag = None
-            if existing_match:
-                for ef in dest_dir.iterdir():
-                    if ef.is_file() and ef.suffix.lower() == ".m4a" and MP4 is not None:
-                        try:
-                            m_ef = MP4(str(ef))
-                            if m_ef.tags:
-                                if "©alb" in m_ef.tags and m_ef.tags["©alb"]:
-                                    existing_alb_tag = m_ef.tags["©alb"]
-                                if "©day" in m_ef.tags and m_ef.tags["©day"]:
-                                    existing_day_tag = m_ef.tags["©day"]
-                                if existing_alb_tag:
-                                    break
-                        except Exception:
-                            pass
+            if len(cls._lastfm_cache) > 500:
+                cls._lastfm_cache.clear()
+            if len(cls._lrclib_cache) > 1000:
+                cls._lrclib_cache.clear()
 
             for item in list(temp_album_dir.iterdir()):
                 dest_file_name = audio_rename_map.get(item.name, item.name)
