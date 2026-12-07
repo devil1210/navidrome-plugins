@@ -47,6 +47,7 @@ Compilaciones/
 *.wasm
 *.ndp
 *.zip
+scripts/listenbrainz_notifier/go_daemon/bin/
 
 # OS & IDE junk
 .DS_Store

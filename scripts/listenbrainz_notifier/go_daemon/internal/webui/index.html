@@ -1,0 +1,356 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Music Bot — Cola de Descargas</title>
+<style>
+  :root {
+    --bg: #0b0e14;
+    --panel: rgba(20, 25, 36, 0.82);
+    --panel-border: rgba(255, 255, 255, 0.08);
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --accent: #6366f1;
+    --accent-hover: #4f46e5;
+    --green: #10b981;
+    --amber: #f59e0b;
+    --red: #ef4444;
+    --blue: #3b82f6;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    background: radial-gradient(circle at 15% 15%, #161d2f 0%, var(--bg) 60%);
+    color: var(--text);
+    min-height: 100vh;
+    padding: 18px;
+    line-height: 1.45;
+  }
+  .container { max-width: 1080px; margin: 0 auto; }
+  .glass {
+    background: var(--panel);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    border: 1px solid var(--panel-border);
+    border-radius: 14px;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+  }
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    padding: 16px 20px;
+    margin-bottom: 18px;
+  }
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .brand h1 { font-size: 1.2rem; font-weight: 700; letter-spacing: -0.01em; }
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 0.78rem;
+    font-weight: 600;
+    padding: 4px 10px;
+    border-radius: 999px;
+    border: 1px solid rgba(255,255,255,0.1);
+  }
+  .badge.active { background: rgba(59, 130, 246, 0.16); color: #60a5fa; border-color: rgba(59,130,246,0.35); }
+  .badge.paused { background: rgba(245, 158, 11, 0.16); color: #fbbf24; border-color: rgba(245,158,11,0.35); }
+  .badge.idle { background: rgba(16, 185, 129, 0.14); color: #34d399; border-color: rgba(16,185,129,0.3); }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+  .controls { display: flex; flex-wrap: wrap; gap: 8px; }
+  button {
+    cursor: pointer;
+    border: 1px solid var(--panel-border);
+    background: rgba(255,255,255,0.06);
+    color: var(--text);
+    font-size: 0.82rem;
+    font-weight: 600;
+    padding: 7px 13px;
+    border-radius: 9px;
+    transition: all 0.15s ease;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  button:hover:not(:disabled) { background: rgba(255,255,255,0.13); transform: translateY(-1px); }
+  button:disabled { opacity: 0.35; cursor: not-allowed; }
+  button.primary { background: var(--accent); border-color: var(--accent); }
+  button.primary:hover:not(:disabled) { background: var(--accent-hover); }
+  button.warn { background: rgba(245, 158, 11, 0.18); border-color: rgba(245, 158, 11, 0.35); color: #fbbf24; }
+  button.danger { background: rgba(239, 68, 68, 0.18); border-color: rgba(239, 68, 68, 0.35); color: #f87171; }
+  button.icon-btn { padding: 4px 8px; font-size: 0.78rem; border-radius: 7px; }
+
+  .section-title {
+    font-size: 0.9rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--muted);
+    margin: 18px 0 10px 4px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .card { padding: 16px 18px; margin-bottom: 14px; }
+  .job-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 10px;
+  }
+  .job-title { font-size: 1.02rem; font-weight: 700; color: #fff; }
+  .job-sub { font-size: 0.84rem; color: var(--muted); margin-top: 2px; }
+  .album-list {
+    margin-top: 10px;
+    border-top: 1px solid var(--panel-border);
+    padding-top: 8px;
+    max-height: 440px;
+    overflow-y: auto;
+  }
+  .album-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 7px 10px;
+    border-radius: 8px;
+    font-size: 0.86rem;
+    border-bottom: 1px solid rgba(255,255,255,0.03);
+  }
+  .album-row:hover { background: rgba(255,255,255,0.04); }
+  .album-row.downloading { background: rgba(59, 130, 246, 0.12); border: 1px solid rgba(59,130,246,0.28); }
+  .album-info { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1; }
+  .album-idx {
+    font-variant-numeric: tabular-nums;
+    font-size: 0.76rem;
+    color: var(--muted);
+    min-width: 26px;
+    text-align: right;
+  }
+  .album-name {
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .album-meta { font-size: 0.76rem; color: var(--muted); white-space: nowrap; }
+  .row-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+  .empty { text-align: center; padding: 36px 20px; color: var(--muted); font-size: 0.92rem; }
+  .toast {
+    position: fixed;
+    bottom: 20px;
+    right: 20px;
+    background: #1e293b;
+    border: 1px solid rgba(255,255,255,0.15);
+    color: #fff;
+    padding: 10px 16px;
+    border-radius: 10px;
+    font-size: 0.85rem;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.45);
+    opacity: 0;
+    transform: translateY(10px);
+    transition: all 0.2s ease;
+    pointer-events: none;
+    z-index: 999;
+  }
+  .toast.show { opacity: 1; transform: translateY(0); }
+</style>
+</head>
+<body>
+<div class="container">
+  <header class="glass">
+    <div class="brand">
+      <span style="font-size:1.5rem">🎵</span>
+      <div>
+        <h1>Cola de Descargas — Music Bot</h1>
+        <div id="statusBadge" class="badge idle" style="margin-top:4px"><span class="dot"></span><span>Cargando...</span></div>
+      </div>
+    </div>
+    <div class="controls">
+      <button id="btnPause" class="warn" onclick="apiPost('/api/pause')">⏸️ Pausar</button>
+      <button id="btnResume" class="primary" onclick="apiPost('/api/resume')" style="display:none">▶️ Reanudar</button>
+      <button id="btnCancelCurrent" class="danger" onclick="confirmAction('/api/cancel_current', '¿Cancelar la descarga actual? Las tareas en espera se mantendrán.')">⏹️ Cancelar Actual</button>
+      <button id="btnCancelAll" class="danger" onclick="confirmAction('/api/cancel_all', '¿Cancelar la descarga actual Y vaciar toda la cola pendiente?')">🗑️ Vaciar Todo</button>
+      <button onclick="loadQueue()">🔄</button>
+    </div>
+  </header>
+
+  <div class="section-title"><span>⚡ Descarga Activa</span><span id="activeMeta" style="font-weight:500;font-size:0.8rem"></span></div>
+  <div id="currentContainer"></div>
+
+  <div class="section-title"><span>📋 Tareas en Espera (<span id="pendingCount">0</span>)</span></div>
+  <div id="pendingContainer"></div>
+</div>
+
+<div id="toast" class="toast"></div>
+
+<script>
+const expandedJobs = new Set();
+
+function showToast(msg) {
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.classList.add('show');
+  setTimeout(() => t.classList.remove('show'), 2800);
+}
+
+async function apiPost(url, body = {}) {
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(body)
+    });
+    const data = await res.json();
+    showToast(data.message || (data.ok ? 'Hecho' : 'Error'));
+    await loadQueue();
+  } catch (e) {
+    showToast('Error de conexión con el servidor');
+  }
+}
+
+function confirmAction(url, msg) {
+  if (confirm(msg)) apiPost(url);
+}
+
+function toggleExpand(jobId) {
+  if (expandedJobs.has(jobId)) expandedJobs.delete(jobId);
+  else expandedJobs.add(jobId);
+  loadQueue();
+}
+
+function esc(s) {
+  return String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function renderAlbumRow(jobId, alb, isActiveJob, totalCount) {
+  const isDownloading = isActiveJob && alb.index === 0;
+  const minIdx = isActiveJob ? 1 : 0;
+  const canUp = !isDownloading && alb.index > minIdx;
+  const canDown = !isDownloading && alb.index < totalCount - 1;
+  const yr = alb.year ? `(${esc(alb.year)})` : '';
+  const typeTag = alb.is_single ? 'Sencillo' : 'Álbum';
+
+  return `
+    <div class="album-row ${isDownloading ? 'downloading' : ''}">
+      <div class="album-info">
+        <span class="album-idx">${isDownloading ? '▶' : (alb.index + 1)}</span>
+        <div style="min-width:0;flex:1">
+          <div class="album-name" title="${esc(alb.album_name)}">${esc(alb.album_name)}</div>
+          <div class="album-meta">${esc(alb.artist_name)} ${yr} · ${typeTag}</div>
+        </div>
+      </div>
+      <div class="row-actions">
+        ${isDownloading ? `<span class="badge active" style="font-size:0.72rem">Descargando</span>` : `
+          <button class="icon-btn" title="Adelantar al principio" ${!canUp ? 'disabled' : ''} onclick="apiPost('/api/album/move', {job_id:'${esc(jobId)}', album_index:${alb.index}, direction:'top'})">⏫</button>
+          <button class="icon-btn" title="Subir 1" ${!canUp ? 'disabled' : ''} onclick="apiPost('/api/album/move', {job_id:'${esc(jobId)}', album_index:${alb.index}, direction:'up'})">⬆️</button>
+          <button class="icon-btn" title="Bajar 1" ${!canDown ? 'disabled' : ''} onclick="apiPost('/api/album/move', {job_id:'${esc(jobId)}', album_index:${alb.index}, direction:'down'})">⬇️</button>
+          <button class="icon-btn danger" title="Quitar de la cola" onclick="apiPost('/api/album/remove', {job_id:'${esc(jobId)}', album_index:${alb.index}})">✕</button>
+        `}
+      </div>
+    </div>
+  `;
+}
+
+async function loadQueue() {
+  try {
+    const res = await fetch('/api/queue');
+    const data = await res.json();
+
+    const badge = document.getElementById('statusBadge');
+    const btnPause = document.getElementById('btnPause');
+    const btnResume = document.getElementById('btnResume');
+
+    if (data.paused) {
+      badge.className = 'badge paused';
+      badge.innerHTML = '<span class="dot"></span><span>Cola Pausada</span>';
+      btnPause.style.display = 'none';
+      btnResume.style.display = 'inline-flex';
+    } else if (data.current_job) {
+      badge.className = 'badge active';
+      badge.innerHTML = `<span class="dot"></span><span>${data.cancel_requested ? 'Cancelando...' : 'Descargando'}</span>`;
+      btnPause.style.display = 'inline-flex';
+      btnResume.style.display = 'none';
+    } else {
+      badge.className = 'badge idle';
+      badge.innerHTML = '<span class="dot"></span><span>Inactivo</span>';
+      btnPause.style.display = 'inline-flex';
+      btnResume.style.display = 'none';
+    }
+
+    document.getElementById('activeMeta').textContent = data.active_details || '';
+    document.getElementById('pendingCount').textContent = data.pending_count || 0;
+
+    // Render current job
+    const curEl = document.getElementById('currentContainer');
+    if (data.current_job) {
+      const j = data.current_job;
+      const albs = j.albums || [];
+      const tracks = j.tracks || [];
+      const rows = albs.map(a => renderAlbumRow(j.job_id, a, true, albs.length)).join('');
+      const trackRows = tracks.map((t, i) => `
+        <div class="album-row"><div class="album-info"><span class="album-idx">${i+1}</span>
+        <div><div class="album-name">${esc(t.title)}</div><div class="album-meta">${esc(t.artist)} · Canción suelta</div></div></div></div>
+      `).join('');
+
+      curEl.innerHTML = `
+        <div class="glass card">
+          <div class="job-header">
+            <div>
+              <div class="job-title">${esc(j.title)}</div>
+              <div class="job-sub">${albs.length} álbum(es) restantes · ${tracks.length} canción(es) sueltas</div>
+            </div>
+          </div>
+          ${(albs.length + tracks.length > 0) ? `<div class="album-list">${rows}${trackRows}</div>` : ''}
+        </div>
+      `;
+    } else {
+      curEl.innerHTML = '<div class="glass empty">No hay ninguna descarga ejecutándose en este momento.</div>';
+    }
+
+    // Render pending jobs
+    const pendEl = document.getElementById('pendingContainer');
+    const jobs = data.pending_jobs || [];
+    if (jobs.length === 0) {
+      pendEl.innerHTML = '<div class="glass empty">La cola de espera está vacía.</div>';
+    } else {
+      pendEl.innerHTML = jobs.map((j, idx) => {
+        const albs = j.albums || [];
+        const isOpen = expandedJobs.has(j.job_id);
+        const albHtml = isOpen ? `<div class="album-list">${albs.map(a => renderAlbumRow(j.job_id, a, false, albs.length)).join('')}</div>` : '';
+        return `
+          <div class="glass card">
+            <div class="job-header">
+              <div>
+                <div class="job-title">#${idx + 1} · ${esc(j.title)}</div>
+                <div class="job-sub">${albs.length} álbum(es) · ${(j.tracks || []).length} canción(es)</div>
+              </div>
+              <div class="row-actions">
+                ${albs.length > 0 ? `<button class="icon-btn" onclick="toggleExpand('${esc(j.job_id)}')">${isOpen ? '▲ Ocultar' : '▼ Ver Álbumes (' + albs.length + ')'}</button>` : ''}
+                <button class="icon-btn" title="Adelantar tarea" ${idx === 0 ? 'disabled' : ''} onclick="apiPost('/api/job/move', {job_id:'${esc(j.job_id)}', direction:'top'})">⏫</button>
+                <button class="icon-btn" title="Subir 1" ${idx === 0 ? 'disabled' : ''} onclick="apiPost('/api/job/move', {job_id:'${esc(j.job_id)}', direction:'up'})">⬆️</button>
+                <button class="icon-btn" title="Bajar 1" ${idx === jobs.length - 1 ? 'disabled' : ''} onclick="apiPost('/api/job/move', {job_id:'${esc(j.job_id)}', direction:'down'})">⬇️</button>
+                <button class="icon-btn danger" title="Eliminar tarea" onclick="apiPost('/api/job/remove', {job_id:'${esc(j.job_id)}'})">✕</button>
+              </div>
+            </div>
+            ${albHtml}
+          </div>
+        `;
+      }).join('');
+    }
+  } catch (e) {
+    console.error(e);
+  }
+}
+
+loadQueue();
+setInterval(loadQueue, 3000);
+</script>
+</body>
+</html>
