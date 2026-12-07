@@ -46,6 +46,22 @@ func (s *Store) SetActiveDetails(details string) {
 	s.mu.Unlock()
 }
 
+// UpdateActiveJobItems updates the remaining albums/tracks of the active job and persists atomically.
+func (s *Store) UpdateActiveJobItems(jobID string, albums []PersistedAlbum, tracks []PersistedTrack) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.currentJob == nil || s.currentJob.JobID != jobID {
+		return
+	}
+	if albums != nil {
+		s.currentJob.Albums = albums
+	}
+	if tracks != nil {
+		s.currentJob.Tracks = tracks
+	}
+	_ = s.saveLocked()
+}
+
 // StartWorker runs the sequential FIFO download loop until ctx is cancelled.
 func (s *Store) StartWorker(ctx context.Context, execFn JobExecutor) {
 	s.mu.Lock()
@@ -97,11 +113,17 @@ func (s *Store) StartWorker(ctx context.Context, execFn JobExecutor) {
 			continue
 		}
 
-		jobCtx, cancel := context.WithTimeout(ctx, 45*time.Minute)
+		jobCtx, cancel := context.WithCancel(ctx)
 		s.SetCancelActiveFunc(cancel)
 		_ = execFn(jobCtx, *jobCopy)
 		cancel()
 		s.SetCancelActiveFunc(nil)
+
+		// If the daemon itself is shutting down (SIGTERM/SIGINT), preserve currentJob
+		// in .download_queue.json so it resumes automatically on next startup.
+		if ctx.Err() != nil {
+			return
+		}
 
 		s.mu.Lock()
 		if s.currentJob != nil && s.currentJob.JobID == jobCopy.JobID {

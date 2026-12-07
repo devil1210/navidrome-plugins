@@ -139,7 +139,12 @@ def run_job_from_stdin(script_dir: Path):
             pass
 
         def _save_queue_state(self):
-            pass
+            if self.current_job:
+                _emit(
+                    "job_progress",
+                    albums=[asdict(a) for a in (self.current_job.albums or [])],
+                    tracks=[asdict(t) for t in (self.current_job.tracks or [])],
+                )
 
         def _worker_loop(self):
             pass

@@ -228,11 +228,17 @@ func main() {
 			payload,
 			func(line string) {
 				var ev struct {
-					Type    string `json:"type"`
-					Details string `json:"details"`
+					Type    string                 `json:"type"`
+					Details string                 `json:"details"`
+					Albums  []queue.PersistedAlbum `json:"albums"`
+					Tracks  []queue.PersistedTrack `json:"tracks"`
 				}
-				if json.Unmarshal([]byte(line), &ev) == nil && ev.Type == "progress" && ev.Details != "" {
-					store.SetActiveDetails(ev.Details)
+				if json.Unmarshal([]byte(line), &ev) == nil {
+					if ev.Type == "progress" && ev.Details != "" {
+						store.SetActiveDetails(ev.Details)
+					} else if ev.Type == "job_progress" {
+						store.UpdateActiveJobItems(job.JobID, ev.Albums, ev.Tracks)
+					}
 				}
 			},
 			pythonBin,
