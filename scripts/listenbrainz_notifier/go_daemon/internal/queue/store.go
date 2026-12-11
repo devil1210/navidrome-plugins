@@ -85,15 +85,17 @@ type PersistedJob struct {
 	Title       string           `json:"title"`
 	SourceDesc  string           `json:"source_desc"`
 	StatusMsgID *int64           `json:"status_msg_id"`
+	IsSecondary bool             `json:"is_secondary,omitempty"`
 	Albums      []PersistedAlbum `json:"albums"`
 	Tracks      []PersistedTrack `json:"tracks"`
 }
 
 // PersistedFile mirrors .download_queue.json on disk.
 type PersistedFile struct {
-	Paused  bool           `json:"paused"`
-	SavedAt float64        `json:"saved_at"`
-	Jobs    []PersistedJob `json:"jobs"`
+	Paused        bool           `json:"paused"`
+	SavedAt       float64        `json:"saved_at"`
+	Jobs          []PersistedJob `json:"jobs"`
+	SecondaryJobs []PersistedJob `json:"secondary_jobs,omitempty"`
 }
 
 // AlbumSnapshot is the UI projection for /api/queue.
@@ -116,12 +118,13 @@ type TrackSnapshot struct {
 
 // JobSnapshot is the UI projection for /api/queue.
 type JobSnapshot struct {
-	JobID      string          `json:"job_id"`
-	Title      string          `json:"title"`
-	SourceDesc string          `json:"source_desc"`
-	IsActive   bool            `json:"is_active"`
-	Albums     []AlbumSnapshot `json:"albums"`
-	Tracks     []TrackSnapshot `json:"tracks"`
+	JobID       string          `json:"job_id"`
+	Title       string          `json:"title"`
+	SourceDesc  string          `json:"source_desc"`
+	IsActive    bool            `json:"is_active"`
+	IsSecondary bool            `json:"is_secondary,omitempty"`
+	Albums      []AlbumSnapshot `json:"albums"`
+	Tracks      []TrackSnapshot `json:"tracks"`
 }
 
 // Snapshot is returned by GET /api/queue.
@@ -132,6 +135,8 @@ type Snapshot struct {
 	CurrentJob      *JobSnapshot  `json:"current_job"`
 	PendingJobs     []JobSnapshot `json:"pending_jobs"`
 	PendingCount    int           `json:"pending_count"`
+	SecondaryJobs   []JobSnapshot `json:"secondary_jobs"`
+	SecondaryCount  int           `json:"secondary_count"`
 }
 
 // ActionResult is returned by POST /api/* queue endpoints.
@@ -149,6 +154,8 @@ type Store struct {
 	activeDetails   string
 	currentJob      *PersistedJob
 	pendingJobs     []PersistedJob
+	secondaryJobs   []PersistedJob
+	preempted       bool
 	onCancelActive  func()
 	notifyCh        chan struct{}
 }
@@ -184,6 +191,7 @@ func (s *Store) Load() error {
 	s.paused = pf.Paused
 	s.currentJob = nil
 	s.pendingJobs = nil
+	s.secondaryJobs = append([]PersistedJob(nil), pf.SecondaryJobs...)
 	if len(pf.Jobs) > 0 {
 		first := pf.Jobs[0]
 		s.currentJob = &first
@@ -206,10 +214,15 @@ func (s *Store) saveLocked() error {
 	if all == nil {
 		all = []PersistedJob{}
 	}
+	sec := s.secondaryJobs
+	if sec == nil {
+		sec = []PersistedJob{}
+	}
 	pf := PersistedFile{
-		Paused:  s.paused,
-		SavedAt: float64(time.Now().UnixNano()) / 1e9,
-		Jobs:    all,
+		Paused:        s.paused,
+		SavedAt:       float64(time.Now().UnixNano()) / 1e9,
+		Jobs:          all,
+		SecondaryJobs: sec,
 	}
 	data, err := json.MarshalIndent(pf, "", "  ")
 	if err != nil {
@@ -259,12 +272,13 @@ func serializeJob(j PersistedJob, isActive bool) JobSnapshot {
 		})
 	}
 	return JobSnapshot{
-		JobID:      j.JobID,
-		Title:      j.Title,
-		SourceDesc: j.SourceDesc,
-		IsActive:   isActive,
-		Albums:     albums,
-		Tracks:     tracks,
+		JobID:       j.JobID,
+		Title:       j.Title,
+		SourceDesc:  j.SourceDesc,
+		IsActive:    isActive,
+		IsSecondary: j.IsSecondary,
+		Albums:      albums,
+		Tracks:      tracks,
 	}
 }
 
@@ -281,6 +295,10 @@ func (s *Store) Snapshot() Snapshot {
 	for _, j := range s.pendingJobs {
 		pending = append(pending, serializeJob(j, false))
 	}
+	secondary := make([]JobSnapshot, 0, len(s.secondaryJobs))
+	for _, j := range s.secondaryJobs {
+		secondary = append(secondary, serializeJob(j, false))
+	}
 	return Snapshot{
 		Paused:          s.paused,
 		CancelRequested: s.cancelRequested,
@@ -288,6 +306,8 @@ func (s *Store) Snapshot() Snapshot {
 		CurrentJob:      current,
 		PendingJobs:     pending,
 		PendingCount:    len(pending),
+		SecondaryJobs:   secondary,
+		SecondaryCount:  len(secondary),
 	}
 }
 

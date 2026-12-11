@@ -51,6 +51,22 @@ func NewHandler(store *queue.Store) http.Handler {
 				return
 			}
 			writeJSON(w, http.StatusOK, store.CancelAll())
+		case "/api/secondary/clear":
+			if !requirePost(w, r) {
+				return
+			}
+			writeJSON(w, http.StatusOK, store.ClearSecondary())
+		case "/api/secondary/enqueue":
+			if !requirePost(w, r) {
+				return
+			}
+			var req queue.PersistedJob
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.JobID == "" {
+				writeJSON(w, http.StatusBadRequest, queue.ActionResult{OK: false, Message: "Job inválido"})
+				return
+			}
+			store.EnqueueSecondary(req)
+			writeJSON(w, http.StatusOK, queue.ActionResult{OK: true, Message: "Añadido a cola secundaria."})
 		case "/api/job/move":
 			if !requirePost(w, r) {
 				return

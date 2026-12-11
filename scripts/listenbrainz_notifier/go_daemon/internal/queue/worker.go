@@ -26,10 +26,40 @@ func (s *Store) signal() {
 	}
 }
 
-// Enqueue appends a job to the queue, persists it, and wakes the worker.
+// Enqueue appends a high-priority primary job, immediately preempting any active
+// secondary job (putting the secondary job's remaining items back at the front of secondaryJobs).
 func (s *Store) Enqueue(job PersistedJob) {
+	job.IsSecondary = false
 	s.mu.Lock()
 	s.pendingJobs = append(s.pendingJobs, job)
+	var preemptCancel func()
+	if s.currentJob != nil && s.currentJob.IsSecondary {
+		pausedSec := *s.currentJob
+		s.secondaryJobs = append([]PersistedJob{pausedSec}, s.secondaryJobs...)
+		s.currentJob = nil
+		s.preempted = true
+		s.activeDetails = "Pausando cola secundaria por solicitud prioritaria..."
+		preemptCancel = s.onCancelActive
+	}
+	_ = s.saveLocked()
+	ch := s.ensureNotifyCh()
+	s.mu.Unlock()
+
+	if preemptCancel != nil {
+		preemptCancel()
+	}
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
+// EnqueueSecondary appends a low-priority background job that only runs when
+// the primary queue is completely idle.
+func (s *Store) EnqueueSecondary(job PersistedJob) {
+	job.IsSecondary = true
+	s.mu.Lock()
+	s.secondaryJobs = append(s.secondaryJobs, job)
 	_ = s.saveLocked()
 	ch := s.ensureNotifyCh()
 	s.mu.Unlock()
@@ -37,6 +67,24 @@ func (s *Store) Enqueue(job PersistedJob) {
 	case ch <- struct{}{}:
 	default:
 	}
+}
+
+// ClearSecondary removes all queued secondary jobs (without cancelling an active primary job).
+func (s *Store) ClearSecondary() ActionResult {
+	s.mu.Lock()
+	s.secondaryJobs = nil
+	var cancelSec func()
+	if s.currentJob != nil && s.currentJob.IsSecondary {
+		s.currentJob = nil
+		s.cancelRequested = true
+		cancelSec = s.onCancelActive
+	}
+	_ = s.saveLocked()
+	s.mu.Unlock()
+	if cancelSec != nil {
+		cancelSec()
+	}
+	return ActionResult{OK: true, Message: "Cola secundaria vaciada."}
 }
 
 // SetActiveDetails updates the live status line shown in /api/queue.
@@ -62,7 +110,7 @@ func (s *Store) UpdateActiveJobItems(jobID string, albums []PersistedAlbum, trac
 	_ = s.saveLocked()
 }
 
-// StartWorker runs the sequential FIFO download loop until ctx is cancelled.
+// StartWorker runs the sequential FIFO download loop with primary-over-secondary priority.
 func (s *Store) StartWorker(ctx context.Context, execFn JobExecutor) {
 	s.mu.Lock()
 	ch := s.ensureNotifyCh()
@@ -88,11 +136,20 @@ func (s *Store) StartWorker(ctx context.Context, execFn JobExecutor) {
 			continue
 		}
 
+		// Primary queue always takes precedence over secondary queue.
 		if s.currentJob == nil && len(s.pendingJobs) > 0 {
 			next := s.pendingJobs[0]
 			s.pendingJobs = s.pendingJobs[1:]
 			s.currentJob = &next
 			s.cancelRequested = false
+			s.preempted = false
+			_ = s.saveLocked()
+		} else if s.currentJob == nil && len(s.secondaryJobs) > 0 {
+			next := s.secondaryJobs[0]
+			s.secondaryJobs = s.secondaryJobs[1:]
+			s.currentJob = &next
+			s.cancelRequested = false
+			s.preempted = false
 			_ = s.saveLocked()
 		}
 
@@ -119,8 +176,7 @@ func (s *Store) StartWorker(ctx context.Context, execFn JobExecutor) {
 		cancel()
 		s.SetCancelActiveFunc(nil)
 
-		// If the daemon itself is shutting down (SIGTERM/SIGINT), preserve currentJob
-		// in .download_queue.json so it resumes automatically on next startup.
+		// Preserve currentJob across daemon shutdown (SIGTERM/SIGINT).
 		if ctx.Err() != nil {
 			return
 		}
@@ -129,7 +185,10 @@ func (s *Store) StartWorker(ctx context.Context, execFn JobExecutor) {
 		if s.currentJob != nil && s.currentJob.JobID == jobCopy.JobID {
 			s.currentJob = nil
 		}
-		s.activeDetails = ""
+		if !s.preempted {
+			s.activeDetails = ""
+		}
+		s.preempted = false
 		s.cancelRequested = false
 		_ = s.saveLocked()
 		s.mu.Unlock()
