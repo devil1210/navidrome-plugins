@@ -38,6 +38,7 @@ KNOWN_MULTIWORD_ARTISTS = {
     "sly & the family stone", "sly and the family stone",
     "katrina and the waves",
     "king gizzard & the lizard wizard",
+    "myth & roid", "myth and roid",
     "love harmony's, inc.", "love harmony's， inc.",
     "daryl hall & john oates", "daryl hall and john oates", "hall & oates",
     "godley & creme", "godley and creme",
