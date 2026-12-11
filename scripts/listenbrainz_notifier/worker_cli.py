@@ -181,8 +181,7 @@ def run_job_from_stdin(script_dir: Path):
             _emit("result", ok=True, job_id=job.job_id)
             return
         resolved_albums = res.get("albums") or []
-        studio_albums = [a for a in resolved_albums if not getattr(a, "is_single", False)]
-        job.albums = studio_albums or resolved_albums
+        job.albums = resolved_albums
         job.tracks = res.get("tracks") or []
         q_bridge._save_queue_state()
         if not job.albums and not job.tracks:
