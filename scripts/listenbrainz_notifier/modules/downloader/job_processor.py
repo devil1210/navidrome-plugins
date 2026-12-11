@@ -335,11 +335,6 @@ def process_download_job(queue: Any, job: DownloadJob):
             ]
 
         if existing_album:
-            if getattr(job, "is_secondary", False):
-                logger.info("⏭️ [Cola Secundaria] Álbum '%s' ya existe en Navidrome. Omitiendo.", album.album_name)
-                skipped_count += 1
-                _mark_album_audited_complete(queue, album, job)
-                continue
             nav_tracks = []
             try:
                 nav_tracks = queue.navidrome.get_album_tracks(existing_album["id"])
@@ -370,6 +365,14 @@ def process_download_job(queue: Any, job: DownloadJob):
                         missing_indices.append(idx_val)
 
                 present_count = len(official_tracks) - len(missing_indices)
+                if getattr(job, "is_secondary", False) and present_count >= 8 and len(missing_indices) <= 2:
+                    logger.info(
+                        "⏭️ [Cola Secundaria] '%s' prácticamente completo (%d/%d pistas). Omitiendo para evitar duplicados.",
+                        album.album_name, present_count, len(official_tracks)
+                    )
+                    skipped_count += 1
+                    _mark_album_audited_complete(queue, album, job)
+                    continue
                 if len(missing_indices) == 0:
                     logger.info(
                         "El %s '%s' ya está completo en Navidrome/disco (%d/%d pistas). Omitiendo.",
@@ -545,12 +548,12 @@ def process_download_job(queue: Any, job: DownloadJob):
                     break
 
         if existing_disk_folder:
-            if getattr(job, "is_secondary", False):
-                logger.info("⏭️ [Cola Secundaria] Álbum '%s' ya existe en disco (%s). Omitiendo.", album.album_name, existing_disk_folder.name)
+            is_valid, track_count, status_msg = queue.downloader.verify_album_integrity(existing_disk_folder)
+            if getattr(job, "is_secondary", False) and track_count >= 8:
+                logger.info("⏭️ [Cola Secundaria] '%s' ya tiene %d pistas en disco (%s). Omitiendo.", album.album_name, track_count, existing_disk_folder.name)
                 skipped_count += 1
                 _mark_album_audited_complete(queue, album, job)
                 continue
-            is_valid, track_count, status_msg = queue.downloader.verify_album_integrity(existing_disk_folder)
 
             disk_files = [
                 f for f in existing_disk_folder.iterdir()
