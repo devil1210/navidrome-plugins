@@ -60,12 +60,16 @@ func NewHandler(store *queue.Store) http.Handler {
 			if !requirePost(w, r) {
 				return
 			}
+			r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 			var req queue.PersistedJob
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.JobID == "" {
 				writeJSON(w, http.StatusBadRequest, queue.ActionResult{OK: false, Message: "Job inválido"})
 				return
 			}
-			store.EnqueueSecondary(req)
+			if !store.EnqueueSecondary(req) {
+				writeJSON(w, http.StatusOK, queue.ActionResult{OK: false, Message: "El trabajo ya existe en la cola secundaria."})
+				return
+			}
 			writeJSON(w, http.StatusOK, queue.ActionResult{OK: true, Message: "Añadido a cola secundaria."})
 		case "/api/secondary/move":
 			if !requirePost(w, r) {
@@ -172,6 +176,7 @@ func requirePost(w http.ResponseWriter, r *http.Request) bool {
 		writeJSON(w, http.StatusMethodNotAllowed, queue.ActionResult{OK: false, Message: "Método no permitido"})
 		return false
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	return true
 }
 

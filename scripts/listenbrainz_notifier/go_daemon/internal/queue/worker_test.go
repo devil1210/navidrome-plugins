@@ -19,7 +19,7 @@ func TestWorkerProcessesAndCancels(t *testing.T) {
 
 	go s.StartWorker(ctx, func(jCtx context.Context, job PersistedJob) error {
 		ran.Add(1)
-		s.SetActiveDetails("Descargando " + job.Title)
+		s.SetActiveDetails(job.JobID, "Descargando "+job.Title)
 		return nil
 	})
 

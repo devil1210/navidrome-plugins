@@ -199,26 +199,39 @@
 <script>
 const expandedJobs = new Set();
 let showAllSecondary = false;
+let toastTimer = null;
+let loadInFlight = false;
+let loadSeq = 0;
+let lastRawSnapshot = '';
 
 function showToast(msg) {
   const t = document.getElementById('toast');
   t.textContent = msg;
   t.classList.add('show');
-  setTimeout(() => t.classList.remove('show'), 2800);
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.remove('show'), 2800);
 }
 
-async function apiPost(url, body = {}) {
+async function apiPost(url, body = {}, triggerBtn = null) {
+  if (triggerBtn) triggerBtn.disabled = true;
   try {
     const res = await fetch(url, {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify(body)
     });
+    if (!res.ok) {
+      showToast(`Error HTTP ${res.status}`);
+      return;
+    }
     const data = await res.json();
     showToast(data.message || (data.ok ? 'Hecho' : 'Error'));
-    await loadQueue();
+    lastRawSnapshot = '';
+    await loadQueue(true);
   } catch (e) {
     showToast('Error de conexión con el servidor');
+  } finally {
+    if (triggerBtn) triggerBtn.disabled = false;
   }
 }
 
@@ -229,8 +242,26 @@ function confirmAction(url, msg) {
 function toggleExpand(jobId) {
   if (expandedJobs.has(jobId)) expandedJobs.delete(jobId);
   else expandedJobs.add(jobId);
-  loadQueue();
+  lastRawSnapshot = '';
+  loadQueue(true);
 }
+
+document.addEventListener('click', (ev) => {
+  const btn = ev.target.closest('button[data-action]');
+  if (!btn || btn.disabled) return;
+  const action = btn.dataset.action;
+  const jobId = btn.dataset.jobId || '';
+  const dir = btn.dataset.dir || '';
+  const albIdx = Number(btn.dataset.albumIndex);
+  if (action === 'toggle-expand') return toggleExpand(jobId);
+  if (action === 'alb-move') return apiPost('/api/album/move', {job_id: jobId, album_index: albIdx, direction: dir}, btn);
+  if (action === 'alb-remove') return apiPost('/api/album/remove', {job_id: jobId, album_index: albIdx}, btn);
+  if (action === 'job-move') return apiPost('/api/job/move', {job_id: jobId, direction: dir}, btn);
+  if (action === 'job-remove') return apiPost('/api/job/remove', {job_id: jobId}, btn);
+  if (action === 'sec-promote') return apiPost('/api/secondary/promote', {job_id: jobId}, btn);
+  if (action === 'sec-move') return apiPost('/api/secondary/move', {job_id: jobId, direction: dir}, btn);
+  if (action === 'sec-remove') return apiPost('/api/secondary/remove', {job_id: jobId}, btn);
+});
 
 function esc(s) {
   return String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -255,20 +286,27 @@ function renderAlbumRow(jobId, alb, isActiveJob, totalCount) {
       </div>
       <div class="row-actions">
         ${isDownloading ? `<span class="badge active" style="font-size:0.72rem">Descargando</span>` : `
-          <button class="icon-btn" title="Adelantar al principio" ${!canUp ? 'disabled' : ''} onclick="apiPost('/api/album/move', {job_id:'${esc(jobId)}', album_index:${alb.index}, direction:'top'})">⏫</button>
-          <button class="icon-btn" title="Subir 1" ${!canUp ? 'disabled' : ''} onclick="apiPost('/api/album/move', {job_id:'${esc(jobId)}', album_index:${alb.index}, direction:'up'})">⬆️</button>
-          <button class="icon-btn" title="Bajar 1" ${!canDown ? 'disabled' : ''} onclick="apiPost('/api/album/move', {job_id:'${esc(jobId)}', album_index:${alb.index}, direction:'down'})">⬇️</button>
-          <button class="icon-btn danger" title="Quitar de la cola" onclick="apiPost('/api/album/remove', {job_id:'${esc(jobId)}', album_index:${alb.index}})">✕</button>
+          <button class="icon-btn" title="Adelantar al principio" ${!canUp ? 'disabled' : ''} data-action="alb-move" data-job-id="${esc(jobId)}" data-album-index="${alb.index}" data-dir="top">⏫</button>
+          <button class="icon-btn" title="Subir 1" ${!canUp ? 'disabled' : ''} data-action="alb-move" data-job-id="${esc(jobId)}" data-album-index="${alb.index}" data-dir="up">⬆️</button>
+          <button class="icon-btn" title="Bajar 1" ${!canDown ? 'disabled' : ''} data-action="alb-move" data-job-id="${esc(jobId)}" data-album-index="${alb.index}" data-dir="down">⬇️</button>
+          <button class="icon-btn danger" title="Quitar de la cola" data-action="alb-remove" data-job-id="${esc(jobId)}" data-album-index="${alb.index}">✕</button>
         `}
       </div>
     </div>
   `;
 }
 
-async function loadQueue() {
+async function loadQueue(force = false) {
+  if (!force && (loadInFlight || document.hidden)) return;
+  const seq = ++loadSeq;
+  loadInFlight = true;
   try {
-    const res = await fetch('/api/queue');
-    const data = await res.json();
+    const res = await fetch('/api/queue', {cache: 'no-store'});
+    const rawText = await res.text();
+    if (seq !== loadSeq) return;
+    if (!force && rawText === lastRawSnapshot) return;
+    lastRawSnapshot = rawText;
+    const data = JSON.parse(rawText);
 
     const badge = document.getElementById('statusBadge');
     const btnPause = document.getElementById('btnPause');
@@ -341,11 +379,11 @@ async function loadQueue() {
                 <div class="job-sub">${albs.length} álbum(es) · ${(j.tracks || []).length} canción(es)</div>
               </div>
               <div class="row-actions">
-                ${albs.length > 0 ? `<button class="icon-btn" onclick="toggleExpand('${esc(j.job_id)}')">${isOpen ? '▲ Ocultar' : '▼ Ver Álbumes (' + albs.length + ')'}</button>` : ''}
-                <button class="icon-btn" title="Adelantar tarea" ${idx === 0 ? 'disabled' : ''} onclick="apiPost('/api/job/move', {job_id:'${esc(j.job_id)}', direction:'top'})">⏫</button>
-                <button class="icon-btn" title="Subir 1" ${idx === 0 ? 'disabled' : ''} onclick="apiPost('/api/job/move', {job_id:'${esc(j.job_id)}', direction:'up'})">⬆️</button>
-                <button class="icon-btn" title="Bajar 1" ${idx === jobs.length - 1 ? 'disabled' : ''} onclick="apiPost('/api/job/move', {job_id:'${esc(j.job_id)}', direction:'down'})">⬇️</button>
-                <button class="icon-btn danger" title="Eliminar tarea" onclick="apiPost('/api/job/remove', {job_id:'${esc(j.job_id)}'})">✕</button>
+                ${albs.length > 0 ? `<button class="icon-btn" data-action="toggle-expand" data-job-id="${esc(j.job_id)}">${isOpen ? '▲ Ocultar' : '▼ Ver Álbumes (' + albs.length + ')'}</button>` : ''}
+                <button class="icon-btn" title="Adelantar tarea" ${idx === 0 ? 'disabled' : ''} data-action="job-move" data-job-id="${esc(j.job_id)}" data-dir="top">⏫</button>
+                <button class="icon-btn" title="Subir 1" ${idx === 0 ? 'disabled' : ''} data-action="job-move" data-job-id="${esc(j.job_id)}" data-dir="up">⬆️</button>
+                <button class="icon-btn" title="Bajar 1" ${idx === jobs.length - 1 ? 'disabled' : ''} data-action="job-move" data-job-id="${esc(j.job_id)}" data-dir="down">⬇️</button>
+                <button class="icon-btn danger" title="Eliminar tarea" data-action="job-remove" data-job-id="${esc(j.job_id)}">✕</button>
               </div>
             </div>
             ${albHtml}
@@ -363,34 +401,36 @@ async function loadQueue() {
       const limit = showAllSecondary ? secJobs.length : Math.min(secJobs.length, 50);
       const visible = secJobs.slice(0, limit);
       let html = visible.map((j, idx) => {
-        const albs = j.albums || [];
+        const albCount = j.album_count || (j.albums || []).length;
         return `
           <div class="glass card" style="padding:12px 16px">
             <div class="job-header" style="margin-bottom:0">
               <div>
                 <div class="job-title">#${idx + 1} · ${esc(j.title)}</div>
-                <div class="job-sub">${albs.length > 0 ? albs.length + ' álbum(es) resueltos' : 'Resolución bajo demanda al iniciar'}</div>
+                <div class="job-sub">${albCount > 0 ? albCount + ' álbum(es) resueltos' : 'Resolución bajo demanda al iniciar'}</div>
               </div>
               <div class="row-actions">
-                <button class="primary" style="padding:5px 10px;font-size:0.78rem" title="Mover a la Cola Principal ahora" onclick="apiPost('/api/secondary/promote', {job_id:'${esc(j.job_id)}'})">⚡ Priorizar</button>
-                <button class="icon-btn" title="Mover al principio" ${idx === 0 ? 'disabled' : ''} onclick="apiPost('/api/secondary/move', {job_id:'${esc(j.job_id)}', direction:'top'})">⏫</button>
-                <button class="icon-btn" title="Subir 1" ${idx === 0 ? 'disabled' : ''} onclick="apiPost('/api/secondary/move', {job_id:'${esc(j.job_id)}', direction:'up'})">⬆️</button>
-                <button class="icon-btn" title="Bajar 1" ${idx === secJobs.length - 1 ? 'disabled' : ''} onclick="apiPost('/api/secondary/move', {job_id:'${esc(j.job_id)}', direction:'down'})">⬇️</button>
-                <button class="icon-btn danger" title="Quitar de secundaria" onclick="apiPost('/api/secondary/remove', {job_id:'${esc(j.job_id)}'})">✕</button>
+                <button class="primary" style="padding:5px 10px;font-size:0.78rem" title="Mover a la Cola Principal ahora" data-action="sec-promote" data-job-id="${esc(j.job_id)}">⚡ Priorizar</button>
+                <button class="icon-btn" title="Mover al principio" ${idx === 0 ? 'disabled' : ''} data-action="sec-move" data-job-id="${esc(j.job_id)}" data-dir="top">⏫</button>
+                <button class="icon-btn" title="Subir 1" ${idx === 0 ? 'disabled' : ''} data-action="sec-move" data-job-id="${esc(j.job_id)}" data-dir="up">⬆️</button>
+                <button class="icon-btn" title="Bajar 1" ${idx === secJobs.length - 1 ? 'disabled' : ''} data-action="sec-move" data-job-id="${esc(j.job_id)}" data-dir="down">⬇️</button>
+                <button class="icon-btn danger" title="Quitar de secundaria" data-action="sec-remove" data-job-id="${esc(j.job_id)}">✕</button>
               </div>
             </div>
           </div>
         `;
       }).join('');
       if (secJobs.length > limit) {
-        html += `<div style="text-align:center;margin-top:10px"><button onclick="showAllSecondary=true;loadQueue()">Mostrar todos (${secJobs.length})</button></div>`;
+        html += `<div style="text-align:center;margin-top:10px"><button onclick="showAllSecondary=true;lastRawSnapshot='';loadQueue(true)">Mostrar todos (${secJobs.length})</button></div>`;
       } else if (showAllSecondary && secJobs.length > 50) {
-        html += `<div style="text-align:center;margin-top:10px"><button onclick="showAllSecondary=false;loadQueue()">Mostrar solo primeros 50</button></div>`;
+        html += `<div style="text-align:center;margin-top:10px"><button onclick="showAllSecondary=false;lastRawSnapshot='';loadQueue(true)">Mostrar solo primeros 50</button></div>`;
       }
       secEl.innerHTML = html;
     }
   } catch (e) {
     console.error(e);
+  } finally {
+    loadInFlight = false;
   }
 }
 

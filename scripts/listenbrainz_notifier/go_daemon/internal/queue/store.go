@@ -123,6 +123,8 @@ type JobSnapshot struct {
 	SourceDesc  string          `json:"source_desc"`
 	IsActive    bool            `json:"is_active"`
 	IsSecondary bool            `json:"is_secondary,omitempty"`
+	AlbumCount  int             `json:"album_count"`
+	TrackCount  int             `json:"track_count"`
 	Albums      []AlbumSnapshot `json:"albums"`
 	Tracks      []TrackSnapshot `json:"tracks"`
 }
@@ -224,7 +226,7 @@ func (s *Store) saveLocked() error {
 		Jobs:          all,
 		SecondaryJobs: sec,
 	}
-	data, err := json.MarshalIndent(pf, "", "  ")
+	data, err := json.Marshal(pf)
 	if err != nil {
 		return err
 	}
@@ -250,26 +252,33 @@ func (s *Store) saveLocked() error {
 	return os.Rename(tmp, s.filePath)
 }
 
-func serializeJob(j PersistedJob, isActive bool) JobSnapshot {
-	albums := make([]AlbumSnapshot, 0, len(j.Albums))
-	for i, a := range j.Albums {
-		albums = append(albums, AlbumSnapshot{
-			Index:      i,
-			AlbumName:  a.AlbumName,
-			ArtistName: a.ArtistName,
-			Year:       a.Year.Value,
-			IsSingle:   a.IsSingle,
-			CoverURL:   a.CoverURL,
-		})
-	}
-	tracks := make([]TrackSnapshot, 0, len(j.Tracks))
-	for i, tr := range j.Tracks {
-		tracks = append(tracks, TrackSnapshot{
-			Index:     i,
-			Title:     tr.Title,
-			Artist:    tr.Artist,
-			AlbumName: tr.AlbumName,
-		})
+func serializeJob(j PersistedJob, isActive bool, summaryOnly bool) JobSnapshot {
+	var albums []AlbumSnapshot
+	var tracks []TrackSnapshot
+	if !summaryOnly {
+		albums = make([]AlbumSnapshot, 0, len(j.Albums))
+		for i, a := range j.Albums {
+			albums = append(albums, AlbumSnapshot{
+				Index:      i,
+				AlbumName:  a.AlbumName,
+				ArtistName: a.ArtistName,
+				Year:       a.Year.Value,
+				IsSingle:   a.IsSingle,
+				CoverURL:   a.CoverURL,
+			})
+		}
+		tracks = make([]TrackSnapshot, 0, len(j.Tracks))
+		for i, tr := range j.Tracks {
+			tracks = append(tracks, TrackSnapshot{
+				Index:     i,
+				Title:     tr.Title,
+				Artist:    tr.Artist,
+				AlbumName: tr.AlbumName,
+			})
+		}
+	} else {
+		albums = []AlbumSnapshot{}
+		tracks = []TrackSnapshot{}
 	}
 	return JobSnapshot{
 		JobID:       j.JobID,
@@ -277,6 +286,8 @@ func serializeJob(j PersistedJob, isActive bool) JobSnapshot {
 		SourceDesc:  j.SourceDesc,
 		IsActive:    isActive,
 		IsSecondary: j.IsSecondary,
+		AlbumCount:  len(j.Albums),
+		TrackCount:  len(j.Tracks),
 		Albums:      albums,
 		Tracks:      tracks,
 	}
@@ -288,16 +299,16 @@ func (s *Store) Snapshot() Snapshot {
 	defer s.mu.Unlock()
 	var current *JobSnapshot
 	if s.currentJob != nil {
-		snap := serializeJob(*s.currentJob, true)
+		snap := serializeJob(*s.currentJob, true, false)
 		current = &snap
 	}
 	pending := make([]JobSnapshot, 0, len(s.pendingJobs))
 	for _, j := range s.pendingJobs {
-		pending = append(pending, serializeJob(j, false))
+		pending = append(pending, serializeJob(j, false, false))
 	}
 	secondary := make([]JobSnapshot, 0, len(s.secondaryJobs))
 	for _, j := range s.secondaryJobs {
-		secondary = append(secondary, serializeJob(j, false))
+		secondary = append(secondary, serializeJob(j, false, true))
 	}
 	return Snapshot{
 		Paused:          s.paused,
@@ -483,13 +494,14 @@ func (s *Store) PromoteSecondaryJob(jobID string) ActionResult {
 	s.pendingJobs = append(s.pendingJobs, job)
 
 	var preemptCancel func()
-	if s.currentJob != nil && s.currentJob.IsSecondary {
+	if s.currentJob != nil && s.currentJob.IsSecondary && s.onCancelActive != nil {
 		pausedSec := *s.currentJob
 		s.secondaryJobs = append([]PersistedJob{pausedSec}, s.secondaryJobs...)
 		s.currentJob = nil
 		s.preempted = true
 		s.activeDetails = "Priorizando artista promovido desde cola secundaria..."
 		preemptCancel = s.onCancelActive
+		s.onCancelActive = nil
 	}
 	_ = s.saveLocked()
 	ch := s.ensureNotifyCh()

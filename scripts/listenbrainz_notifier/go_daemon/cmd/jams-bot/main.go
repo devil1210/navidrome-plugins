@@ -235,9 +235,12 @@ func main() {
 				}
 				if json.Unmarshal([]byte(line), &ev) == nil {
 					if ev.Type == "progress" && ev.Details != "" {
-						store.SetActiveDetails(ev.Details)
+						store.SetActiveDetails(job.JobID, ev.Details)
 					} else if ev.Type == "job_progress" {
 						store.UpdateActiveJobItems(job.JobID, ev.Albums, ev.Tracks)
+					} else if ev.Type == "circuit_breaker" {
+						log.Printf("⚠️ Circuit breaker activado por worker para job %s -> pausando cola", job.JobID)
+						store.Pause()
 					}
 				}
 			},

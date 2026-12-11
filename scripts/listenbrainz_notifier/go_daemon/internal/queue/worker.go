@@ -33,13 +33,14 @@ func (s *Store) Enqueue(job PersistedJob) {
 	s.mu.Lock()
 	s.pendingJobs = append(s.pendingJobs, job)
 	var preemptCancel func()
-	if s.currentJob != nil && s.currentJob.IsSecondary {
+	if s.currentJob != nil && s.currentJob.IsSecondary && s.onCancelActive != nil {
 		pausedSec := *s.currentJob
 		s.secondaryJobs = append([]PersistedJob{pausedSec}, s.secondaryJobs...)
 		s.currentJob = nil
 		s.preempted = true
 		s.activeDetails = "Pausando cola secundaria por solicitud prioritaria..."
 		preemptCancel = s.onCancelActive
+		s.onCancelActive = nil
 	}
 	_ = s.saveLocked()
 	ch := s.ensureNotifyCh()
@@ -55,10 +56,20 @@ func (s *Store) Enqueue(job PersistedJob) {
 }
 
 // EnqueueSecondary appends a low-priority background job that only runs when
-// the primary queue is completely idle.
-func (s *Store) EnqueueSecondary(job PersistedJob) {
+// the primary queue is completely idle (ignoring duplicate JobIDs).
+func (s *Store) EnqueueSecondary(job PersistedJob) bool {
 	job.IsSecondary = true
 	s.mu.Lock()
+	if s.currentJob != nil && s.currentJob.JobID == job.JobID {
+		s.mu.Unlock()
+		return false
+	}
+	for i := range s.secondaryJobs {
+		if s.secondaryJobs[i].JobID == job.JobID {
+			s.mu.Unlock()
+			return false
+		}
+	}
 	s.secondaryJobs = append(s.secondaryJobs, job)
 	_ = s.saveLocked()
 	ch := s.ensureNotifyCh()
@@ -67,6 +78,7 @@ func (s *Store) EnqueueSecondary(job PersistedJob) {
 	case ch <- struct{}{}:
 	default:
 	}
+	return true
 }
 
 // ClearSecondary removes all queued secondary jobs (without cancelling an active primary job).
@@ -87,10 +99,12 @@ func (s *Store) ClearSecondary() ActionResult {
 	return ActionResult{OK: true, Message: "Cola secundaria vaciada."}
 }
 
-// SetActiveDetails updates the live status line shown in /api/queue.
-func (s *Store) SetActiveDetails(details string) {
+// SetActiveDetails updates the live status line shown in /api/queue if jobID matches.
+func (s *Store) SetActiveDetails(jobID, details string) {
 	s.mu.Lock()
-	s.activeDetails = details
+	if jobID == "" || (s.currentJob != nil && s.currentJob.JobID == jobID) {
+		s.activeDetails = details
+	}
 	s.mu.Unlock()
 }
 
@@ -154,9 +168,13 @@ func (s *Store) StartWorker(ctx context.Context, execFn JobExecutor) {
 		}
 
 		var jobCopy *PersistedJob
+		var jobCtx context.Context
+		var cancel context.CancelFunc
 		if s.currentJob != nil {
 			j := *s.currentJob
 			jobCopy = &j
+			jobCtx, cancel = context.WithCancel(ctx)
+			s.onCancelActive = cancel
 		}
 		s.mu.Unlock()
 
@@ -170,18 +188,19 @@ func (s *Store) StartWorker(ctx context.Context, execFn JobExecutor) {
 			continue
 		}
 
-		jobCtx, cancel := context.WithCancel(ctx)
-		s.SetCancelActiveFunc(cancel)
 		_ = execFn(jobCtx, *jobCopy)
 		cancel()
-		s.SetCancelActiveFunc(nil)
 
 		// Preserve currentJob across daemon shutdown (SIGTERM/SIGINT).
 		if ctx.Err() != nil {
+			s.mu.Lock()
+			s.onCancelActive = nil
+			s.mu.Unlock()
 			return
 		}
 
 		s.mu.Lock()
+		s.onCancelActive = nil
 		if s.currentJob != nil && s.currentJob.JobID == jobCopy.JobID {
 			s.currentJob = nil
 		}

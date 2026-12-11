@@ -170,7 +170,16 @@ def run_job_from_stdin(script_dir: Path):
         from modules.resolver import UniversalResolver
         artist_query = job.source_desc[len("/add_artist "):].strip()
         _emit("progress", details=f"Resolviendo discografía de {artist_query}...")
-        res = UniversalResolver().resolve_input(artist_query)
+        try:
+            res = UniversalResolver().resolve_input(artist_query)
+        except Exception as exc:
+            logger.warning("Error resolviendo discografía de '%s': %s", artist_query, exc)
+            _emit("result", ok=False, job_id=job.job_id)
+            return
+        if res.get("kind") not in ("artist", None) and res.get("total_albums") is None:
+            logger.info("'%s' no resolvió como discografía de artista (kind=%s). Omitiendo.", artist_query, res.get("kind"))
+            _emit("result", ok=True, job_id=job.job_id)
+            return
         resolved_albums = res.get("albums") or []
         studio_albums = [a for a in resolved_albums if not getattr(a, "is_single", False)]
         job.albums = studio_albums or resolved_albums
@@ -183,6 +192,8 @@ def run_job_from_stdin(script_dir: Path):
 
     _emit("progress", details=f"Iniciando {job.title}...")
     process_download_job(q_bridge, job)
+    if getattr(q_bridge, "paused", False):
+        _emit("circuit_breaker")
     _emit("result", ok=True, job_id=job.job_id)
 
 
