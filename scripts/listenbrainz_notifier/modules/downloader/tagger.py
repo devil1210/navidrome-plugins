@@ -8,6 +8,8 @@ import json
 import logging
 import os
 import re
+import threading
+import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -43,6 +45,10 @@ KNOWN_MULTIWORD_ARTISTS = {
     "louis armstrong & his orchestra", "louis armstrong and his orchestra",
     "willie colón & legal alien", "willie colon & legal alien",
     "ac/dc",
+    "al bano & romina power", "al bano y romina power", "al bano and romina power",
+    "wisin & yandel", "wisin y yandel",
+    "alex bueno & orquesta liberación", "alex bueno y orquesta liberación",
+    "illya kuryaki and the valderramas", "illya kuryaki & the valderramas",
 }
 
 
@@ -315,8 +321,21 @@ def cleanup_loose_images(target_folder: Path, cover_url: Optional[str] = None):
     process_album_cover(target_folder, cover_url=cover_url)
 
 
+_ITUNES_META_CACHE: Dict[str, tuple] = {}
+_ITUNES_META_LOCK = threading.Lock()
+_ITUNES_CACHE_TTL = 3600.0
+
+
 def quick_metadata_lookup(title: str, artist: str) -> Optional[Dict[str, Any]]:
-    """Consulta ultra-rápida a iTunes Search API (< 500ms) para enriquecer metadatos."""
+    """Consulta ultra-rápida a iTunes Search API (< 500ms) con caché TTL en memoria."""
+    cache_key = f"{artist.lower().strip()}::{title.lower().strip()}"
+    now = time.time()
+    with _ITUNES_META_LOCK:
+        cached = _ITUNES_META_CACHE.get(cache_key)
+        if cached and (now - cached[0]) < _ITUNES_CACHE_TTL:
+            return cached[1]
+
+    result = None
     try:
         clean_q = f"{title} {artist}".strip()
         q = urllib.parse.quote(clean_q)
@@ -326,7 +345,7 @@ def quick_metadata_lookup(title: str, artist: str) -> Optional[Dict[str, Any]]:
             data = json.loads(resp.read().decode("utf-8"))
             if data.get("resultCount", 0) > 0:
                 r = data["results"][0]
-                return {
+                result = {
                     "genre": r.get("primaryGenreName"),
                     "release_date": r.get("releaseDate", "")[:10],
                     "collection_name": r.get("collectionName"),
@@ -335,7 +354,35 @@ def quick_metadata_lookup(title: str, artist: str) -> Optional[Dict[str, Any]]:
                 }
     except Exception as e:
         logger.debug("Error en consulta rápida iTunes para '%s - %s': %s", artist, title, e)
-    return None
+
+    with _ITUNES_META_LOCK:
+        if len(_ITUNES_META_CACHE) > 1000:
+            _ITUNES_META_CACHE.clear()
+        _ITUNES_META_CACHE[cache_key] = (now, result)
+    return result
+
+
+def clean_artist_token(p: str) -> str:
+    """Strips guest/collaborator prefixes, Spanish credit wrappers, and stray symbols."""
+    s = p.strip()
+    if s.lower() in ("(k)now_name",):
+        return s
+    s = re.sub(
+        r"^\s*\(\s*(?:con\s+(?:la\s+)?participaci[oó]n(?:\s+especial)?\s+de|con\s+(?:la\s+)?colaboraci[oó]n(?:\s+especial)?\s+de|artista\s+invitado\s*:?|invitado\s*:?|spanish\s+trans\.?\s*:?|featuring|feat\.?|ft\.?)\s*(.*?)\s*\)?\s*$",
+        r"\1",
+        s,
+        flags=re.IGNORECASE,
+    )
+    s = re.sub(
+        r"^\s*(?:con\s+(?:la\s+)?participaci[oó]n(?:\s+especial)?\s+de|con\s+(?:la\s+)?colaboraci[oó]n(?:\s+especial)?\s+de|artista\s+invitado\s*:?|invitado\s*:?)\s*(.*?)$",
+        r"\1",
+        s,
+        flags=re.IGNORECASE,
+    )
+    s = re.sub(r"^\s*\([A-Za-z\s]+\)\s+([A-Za-z0-9].+)$", r"\1", s)
+    s = re.sub(r"^\.\s*", "", s)
+    s = re.sub(r"^[\s\.,;\-]+", "", s).strip(" '\"\t\r\n")
+    return s
 
 
 def split_artists(raw: Union[str, List[str]]) -> List[str]:
@@ -343,30 +390,30 @@ def split_artists(raw: Union[str, List[str]]) -> List[str]:
     if not raw:
         return []
     if isinstance(raw, list):
-        if len(raw) > 1:
-            result = []
-            for x in raw:
-                result.extend(split_artists(x))
-            return result
-        s = str(raw[0])
-    else:
-        s = str(raw)
-
-    s = s.strip()
+        result = []
+        for x in raw:
+            result.extend(split_artists(x))
+        return result
+    s = str(raw).strip()
     if not s or s.lower() in KNOWN_MULTIWORD_ARTISTS:
-        return [s]
+        return [clean_artist_token(s)]
 
-    pattern = r"(?:\s+(?:feat\s*\.?|ft\s*\.?|featuring|with|con)\s+|[;/•]|\s+&\s+|\s*,\s*)"
-    parts = re.split(pattern, s, flags=re.IGNORECASE)
+    # Check for guest wrappers on the whole string first
+    cleaned_s = clean_artist_token(s)
+    if cleaned_s != s and cleaned_s.lower() in KNOWN_MULTIWORD_ARTISTS:
+        return [cleaned_s]
+
+    pattern = r"(?:\s+(?:a\s+dueto\s+con|a\s+d[uú]o\s+con|dueto\s+con|d[uú]o\s+con|feat\s*\.?|ft\s*\.?|featuring|with|con|y)\s+|[;/•]|\s+&\s+|\s*,\s*)"
+    parts = re.split(pattern, cleaned_s, flags=re.IGNORECASE)
     cleaned: List[str] = []
     seen = set()
     for p in parts:
-        p_clean = re.sub(r"^[\s\.,;\-]+", "", p).strip()
+        p_clean = clean_artist_token(p)
         if p_clean and p_clean.lower() not in seen:
             seen.add(p_clean.lower())
             cleaned.append(p_clean)
 
-    return cleaned if len(cleaned) > 1 else [s]
+    return cleaned if len(cleaned) > 1 else [clean_artist_token(cleaned_s)]
 
 
 def process_album_metadata(
@@ -379,6 +426,7 @@ def process_album_metadata(
     target_file: Optional[Path] = None,
     uid: int = 1000,
     gid: int = 1000,
+    official_total_tracks: Optional[int] = None,
 ):
     """Blinda las pistas descargadas (.m4a) con todos los metadatos requeridos por MusicBrainz Picard."""
     if not target_folder.exists():
@@ -388,7 +436,9 @@ def process_album_metadata(
     if not targets:
         return
 
-    total_tracks = len(targets)
+    total_tracks = official_total_tracks if (official_total_tracks and official_total_tracks > len(targets)) else len(targets)
+    if track_titles and len(track_titles) > total_tracks:
+        total_tracks = len(track_titles)
     extra_meta = quick_metadata_lookup(album_name, album_artist)
     genre = extra_meta.get("genre") if extra_meta else None
     release_date = extra_meta.get("release_date") if extra_meta else None
@@ -455,16 +505,16 @@ def process_album_metadata(
 
             current_trkn = mp4.get("trkn")
             track_num = idx
+            m_name = re.match(r"^(\d{1,3})\s*-\s*", m4a_file.name)
+            parsed_num = int(m_name.group(1)) if m_name else None
             if not current_trkn or current_trkn == [(0, 0)]:
-                m = re.match(r"^(\d{1,2})\s*-\s*", m4a_file.name)
-                if m:
-                    try:
-                        track_num = int(m.group(1))
-                    except Exception:
-                        pass
+                if parsed_num:
+                    track_num = parsed_num
                 mp4["trkn"] = [(track_num, total_tracks)]
             elif current_trkn and current_trkn[0][0] > 0:
                 track_num = current_trkn[0][0]
+                if total_tracks > current_trkn[0][1]:
+                    mp4["trkn"] = [(track_num, total_tracks)]
 
             if "disk" not in mp4:
                 mp4["disk"] = [(1, 1)]
