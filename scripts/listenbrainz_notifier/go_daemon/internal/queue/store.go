@@ -412,6 +412,99 @@ func (s *Store) RemoveJob(jobID string) ActionResult {
 	return ActionResult{OK: false, Message: "Trabajo no encontrado en la cola pendiente."}
 }
 
+// MoveSecondaryJob reorders a job inside secondaryJobs ("top", "up", "down").
+func (s *Store) MoveSecondaryJob(jobID, direction string) ActionResult {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	idx := -1
+	for i := range s.secondaryJobs {
+		if s.secondaryJobs[i].JobID == jobID {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return ActionResult{OK: false, Message: "Trabajo no encontrado en la cola secundaria."}
+	}
+	switch direction {
+	case "top":
+		if idx > 0 {
+			j := s.secondaryJobs[idx]
+			copy(s.secondaryJobs[1:idx+1], s.secondaryJobs[0:idx])
+			s.secondaryJobs[0] = j
+		}
+	case "up":
+		if idx > 0 {
+			s.secondaryJobs[idx-1], s.secondaryJobs[idx] = s.secondaryJobs[idx], s.secondaryJobs[idx-1]
+		}
+	case "down":
+		if idx < len(s.secondaryJobs)-1 {
+			s.secondaryJobs[idx], s.secondaryJobs[idx+1] = s.secondaryJobs[idx+1], s.secondaryJobs[idx]
+		}
+	default:
+		return ActionResult{OK: false, Message: "Dirección inválida."}
+	}
+	_ = s.saveLocked()
+	return ActionResult{OK: true, Message: "Orden de cola secundaria actualizado."}
+}
+
+// RemoveSecondaryJob removes a job from secondaryJobs by ID.
+func (s *Store) RemoveSecondaryJob(jobID string) ActionResult {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.secondaryJobs {
+		if s.secondaryJobs[i].JobID == jobID {
+			s.secondaryJobs = append(s.secondaryJobs[:i], s.secondaryJobs[i+1:]...)
+			_ = s.saveLocked()
+			return ActionResult{OK: true, Message: "Eliminado de la cola secundaria."}
+		}
+	}
+	return ActionResult{OK: false, Message: "Trabajo no encontrado en la cola secundaria."}
+}
+
+// PromoteSecondaryJob moves a job from secondaryJobs to the primary queue,
+// preempting any currently running secondary job.
+func (s *Store) PromoteSecondaryJob(jobID string) ActionResult {
+	s.mu.Lock()
+	idx := -1
+	for i := range s.secondaryJobs {
+		if s.secondaryJobs[i].JobID == jobID {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		s.mu.Unlock()
+		return ActionResult{OK: false, Message: "Trabajo no encontrado en la cola secundaria."}
+	}
+	job := s.secondaryJobs[idx]
+	s.secondaryJobs = append(s.secondaryJobs[:idx], s.secondaryJobs[idx+1:]...)
+	job.IsSecondary = false
+	s.pendingJobs = append(s.pendingJobs, job)
+
+	var preemptCancel func()
+	if s.currentJob != nil && s.currentJob.IsSecondary {
+		pausedSec := *s.currentJob
+		s.secondaryJobs = append([]PersistedJob{pausedSec}, s.secondaryJobs...)
+		s.currentJob = nil
+		s.preempted = true
+		s.activeDetails = "Priorizando artista promovido desde cola secundaria..."
+		preemptCancel = s.onCancelActive
+	}
+	_ = s.saveLocked()
+	ch := s.ensureNotifyCh()
+	s.mu.Unlock()
+
+	if preemptCancel != nil {
+		preemptCancel()
+	}
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+	return ActionResult{OK: true, Message: "Movido a la cola principal con prioridad."}
+}
+
 func (s *Store) findJobLocked(jobID string) (*PersistedJob, bool) {
 	if s.currentJob != nil && s.currentJob.JobID == jobID {
 		return s.currentJob, true

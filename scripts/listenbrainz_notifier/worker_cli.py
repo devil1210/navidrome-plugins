@@ -166,6 +166,21 @@ def run_job_from_stdin(script_dir: Path):
     )
     q_bridge.current_job = job
 
+    if not job.albums and not job.tracks and (job.source_desc or "").startswith("/add_artist "):
+        from modules.resolver import UniversalResolver
+        artist_query = job.source_desc[len("/add_artist "):].strip()
+        _emit("progress", details=f"Resolviendo discografía de {artist_query}...")
+        res = UniversalResolver().resolve_input(artist_query)
+        resolved_albums = res.get("albums") or []
+        studio_albums = [a for a in resolved_albums if not getattr(a, "is_single", False)]
+        job.albums = studio_albums or resolved_albums
+        job.tracks = res.get("tracks") or []
+        q_bridge._save_queue_state()
+        if not job.albums and not job.tracks:
+            logger.info("No se encontraron álbumes ni pistas para '%s'. Omitiendo.", artist_query)
+            _emit("result", ok=True, job_id=job.job_id)
+            return
+
     _emit("progress", details=f"Iniciando {job.title}...")
     process_download_job(q_bridge, job)
     _emit("result", ok=True, job_id=job.job_id)

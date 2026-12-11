@@ -67,6 +67,43 @@ func NewHandler(store *queue.Store) http.Handler {
 			}
 			store.EnqueueSecondary(req)
 			writeJSON(w, http.StatusOK, queue.ActionResult{OK: true, Message: "Añadido a cola secundaria."})
+		case "/api/secondary/move":
+			if !requirePost(w, r) {
+				return
+			}
+			var req struct {
+				JobID     string `json:"job_id"`
+				Direction string `json:"direction"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				writeJSON(w, http.StatusBadRequest, queue.ActionResult{OK: false, Message: "JSON inválido"})
+				return
+			}
+			writeJSON(w, http.StatusOK, store.MoveSecondaryJob(req.JobID, req.Direction))
+		case "/api/secondary/remove":
+			if !requirePost(w, r) {
+				return
+			}
+			var req struct {
+				JobID string `json:"job_id"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				writeJSON(w, http.StatusBadRequest, queue.ActionResult{OK: false, Message: "JSON inválido"})
+				return
+			}
+			writeJSON(w, http.StatusOK, store.RemoveSecondaryJob(req.JobID))
+		case "/api/secondary/promote":
+			if !requirePost(w, r) {
+				return
+			}
+			var req struct {
+				JobID string `json:"job_id"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				writeJSON(w, http.StatusBadRequest, queue.ActionResult{OK: false, Message: "JSON inválido"})
+				return
+			}
+			writeJSON(w, http.StatusOK, store.PromoteSecondaryJob(req.JobID))
 		case "/api/job/move":
 			if !requirePost(w, r) {
 				return

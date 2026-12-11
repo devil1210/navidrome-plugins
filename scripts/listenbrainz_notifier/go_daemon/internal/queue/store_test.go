@@ -82,4 +82,24 @@ func TestStoreRoundTripAndReorder(t *testing.T) {
 	if s2.Snapshot().CurrentJob.Albums[1].AlbumName != "Alb2" {
 		t.Fatalf("persisted order mismatch")
 	}
+
+	// Secondary queue reorder, promote, and remove
+	s2.EnqueueSecondary(PersistedJob{JobID: "secA", Title: "Artist A"})
+	s2.EnqueueSecondary(PersistedJob{JobID: "secB", Title: "Artist B"})
+	if res := s2.MoveSecondaryJob("secB", "top"); !res.OK {
+		t.Fatalf("MoveSecondaryJob top failed: %s", res.Message)
+	}
+	if s2.Snapshot().SecondaryJobs[0].JobID != "secB" {
+		t.Fatalf("expected secB first")
+	}
+	if res := s2.PromoteSecondaryJob("secB"); !res.OK {
+		t.Fatalf("PromoteSecondaryJob failed: %s", res.Message)
+	}
+	snap2 := s2.Snapshot()
+	if snap2.SecondaryCount != 1 || snap2.PendingCount != 1 || snap2.PendingJobs[0].JobID != "secB" {
+		t.Fatalf("unexpected state after promote: pending=%d secondary=%d", snap2.PendingCount, snap2.SecondaryCount)
+	}
+	if res := s2.RemoveSecondaryJob("secA"); !res.OK || s2.Snapshot().SecondaryCount != 0 {
+		t.Fatalf("RemoveSecondaryJob failed")
+	}
 }
