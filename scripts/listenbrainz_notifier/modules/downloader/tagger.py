@@ -39,6 +39,18 @@ KNOWN_MULTIWORD_ARTISTS = {
     "katrina and the waves",
     "king gizzard & the lizard wizard",
     "myth & roid", "myth and roid",
+    "jesse & joy", "jesse y joy",
+    "wisin & yandel", "wisin y yandel",
+    "zion & lennox", "zion y lennox",
+    "monchy & alexandra", "monchy y alexandra",
+    "rkm & ken-y", "rkm & ken y", "rakim & ken-y",
+    "george thorogood & the destroyers",
+    "derek & the dominos",
+    "flotsam & jetsam",
+    "selena gomez & the scene",
+    "alan sutton y las criaturitas de la ansiedad",
+    "larry gatlin & the gatlin brothers",
+    "grover washington, jr.", "grover washington, jr",
     "love harmony's, inc.", "love harmony's， inc.",
     "daryl hall & john oates", "daryl hall and john oates", "hall & oates",
     "godley & creme", "godley and creme",
@@ -404,7 +416,7 @@ def split_artists(raw: Union[str, List[str]]) -> List[str]:
     if cleaned_s != s and cleaned_s.lower() in KNOWN_MULTIWORD_ARTISTS:
         return [cleaned_s]
 
-    pattern = r"(?:\s+(?:a\s+dueto\s+con|a\s+d[uú]o\s+con|dueto\s+con|d[uú]o\s+con|feat\s*\.?|ft\s*\.?|featuring|with|con|y)\s+|[;/•]|\s+&\s+|\s*,\s*)"
+    pattern = r"(?:\s+(?:a\s+dueto\s+con|a\s+d[uú]o\s+con|dueto\s+con|d[uú]o\s+con|feat\s*\.?\s*|ft\s*\.?\s*|featuring\s+|with\s+|con\s+|y\s+)|[;/•]|\s+&\s+|\s*,\s*)"
     parts = re.split(pattern, cleaned_s, flags=re.IGNORECASE)
     cleaned: List[str] = []
     seen = set()
