@@ -21,6 +21,123 @@ from .streamer import AlbumProgressStreamer
 logger = logging.getLogger("listenbrainz_notifier")
 
 
+def _mark_album_audited_complete(queue: Any, album: Any, job: Optional[DownloadJob] = None):
+    """Marks both the resolved album name and any original candidate album name as audited complete."""
+    if not getattr(queue, "state_tracker", None):
+        return
+    try:
+        queue.state_tracker.mark_audited_complete(album.album_name, album.artist_name)
+        orig_name = getattr(album, "original_album_name", None)
+        if orig_name and orig_name != album.album_name:
+            queue.state_tracker.mark_audited_complete(orig_name, album.artist_name)
+        if job and "Nocturno:" in (job.title or ""):
+            try:
+                orig_part = job.title.split("Nocturno:", 1)[1].strip()
+                if " — " in orig_part:
+                    o_art, o_alb = orig_part.split(" — ", 1)
+                    queue.state_tracker.mark_audited_complete(o_alb.strip(), o_art.strip())
+            except Exception:
+                pass
+    except Exception as e:
+        logger.debug("Error marcando álbum completo en state_tracker: %s", e)
+
+
+_BLOCK_KEYWORDS = (
+    "bloqueo temporal",
+    "bot",
+    "sign in",
+    "confirm your age",
+    "confirm you’re not a bot",
+    "confirm you're not a bot",
+    "video unavailable",
+    "rate-limited",
+    "http error 403",
+    "cookies",
+)
+
+
+def _handle_album_failure(
+    queue: Any,
+    album: ResolvedAlbum,
+    job: DownloadJob,
+    err: Any,
+    chat_id: str,
+    descargas_thread_id: Optional[str],
+    idx: int,
+    total_albums: int,
+    is_single_release: bool,
+    item_type: str,
+    batch_items: List[Dict[str, Any]],
+    update_batch_cb: Any,
+) -> bool:
+    """Records failure, updates Circuit Breaker, and returns True if queue should pause/break."""
+    if getattr(queue, "state_tracker", None):
+        queue.state_tracker.record_failed_item(
+            name=album.album_name,
+            artist=album.artist_name,
+            url=album.url,
+            reason=str(err),
+        )
+        orig_name = getattr(album, "original_album_name", None)
+        if orig_name and orig_name != album.album_name:
+            queue.state_tracker.record_failed_item(
+                name=orig_name,
+                artist=album.artist_name,
+                url=album.url,
+                reason=str(err),
+            )
+        if "Nocturno:" in (job.title or ""):
+            try:
+                orig_part = job.title.split("Nocturno:", 1)[1].strip()
+                if " — " in orig_part:
+                    o_art, o_alb = orig_part.split(" — ", 1)
+                    queue.state_tracker.record_failed_item(
+                        name=o_alb.strip(),
+                        artist=o_art.strip(),
+                        url=album.url,
+                        reason=str(err),
+                    )
+            except Exception as ex:
+                logger.debug("Error parsing Nocturno title for failure tracking: %s", ex)
+
+    err_str = str(err).lower()
+    if any(w in err_str for w in _BLOCK_KEYWORDS):
+        queue.consecutive_block_errors += 1
+    else:
+        queue.consecutive_block_errors = 0
+
+    logger.error("Error descargando %s '%s': %s", item_type.lower(), album.album_name, err)
+    if not is_single_release and idx <= len(batch_items):
+        batch_items[idx - 1]["status"] = "failed"
+        update_batch_cb(batch_items[idx - 1]["name"])
+        queue._send_reply(
+            chat_id,
+            f"⚠️ <b>[{idx}/{total_albums}] Error descargando {item_type.lower()}:</b>\n"
+            f"• <b>{album.artist_name}</b> — <i>{album.album_name}</i>\n"
+            f"• <i>{err}</i>",
+            descargas_thread_id,
+        )
+
+    if queue.consecutive_block_errors >= 3:
+        logger.warning("Circuit breaker activado: 3 fallos consecutivos por posible bloqueo/cookies de YouTube. Pausando cola.")
+        with queue.lock:
+            if job.albums and job.albums[0] is album:
+                job.albums.pop(0)
+            queue.paused = True
+            qsize = queue.queue.qsize() + len(job.albums)
+            queue._save_queue_state()
+        queue._send_reply(
+            chat_id,
+            f"🛑 <b>Cola pausada por protección (Circuit Breaker):</b>\n"
+            f"• Se detectaron <b>3 fallos consecutivos</b> por bloqueo, restricción de edad o cookies expiradas en YouTube.\n"
+            f"• Se <b>pausó la cola automáticamente</b> manteniendo las tareas pendientes ({qsize} en espera).\n"
+            f"💡 <i>Renueva las cookies o espera unos minutos, luego usa <code>/reanudar</code> o la WebApp para continuar.</i>",
+            descargas_thread_id,
+        )
+        return True
+    return False
+
+
 def process_download_job(queue: Any, job: DownloadJob):
     """Executes a single DownloadJob sequentially, tracking progress and updating batch status."""
     chat_id = job.chat_id
@@ -47,17 +164,19 @@ def process_download_job(queue: Any, job: DownloadJob):
         or job.thread_id
     )
 
-    total_albums = len(job.albums)
-    total_tracks = len(job.tracks)
+    original_albums = list(job.albums)
+    original_tracks = list(job.tracks)
+    total_albums = len(original_albums)
+    total_tracks = len(original_tracks)
     is_incompletes_batch = "Incompletos" in (job.source_desc or "") or "Lote" in (job.title or "")
     is_single_release = not is_incompletes_batch and ((total_albums == 1 and total_tracks == 0) or (total_albums == 0 and total_tracks == 1))
 
     batch_items: List[Dict[str, Any]] = []
     if not is_single_release:
-        for b_idx, a in enumerate(job.albums, 1):
+        for b_idx, a in enumerate(original_albums, 1):
             itype = "Sencillo" if getattr(a, "is_single", False) else "Álbum"
             batch_items.append({"index": b_idx, "type": itype, "name": f"{a.artist_name} — {a.album_name}", "status": "pending"})
-        for t_idx, trk in enumerate(job.tracks, len(job.albums) + 1):
+        for t_idx, trk in enumerate(original_tracks, total_albums + 1):
             batch_items.append({"index": t_idx, "type": "Pista", "name": f"{trk.artist} — {trk.title}", "status": "pending"})
 
     batch_msg_id = None
@@ -140,10 +259,20 @@ def process_download_job(queue: Any, job: DownloadJob):
     ok_count = 0
     skipped_count = 0
     failed_count = 0
+    needs_navidrome_scan = False
     failed_albums: List[ResolvedAlbum] = []
     failed_tracks: List[ResolvedTrack] = []
 
-    for idx, album in enumerate(job.albums, 1):
+    idx = 0
+    prev_album = None
+    while True:
+        if prev_album is not None and not queue.cancel_requested and queue.running:
+            with queue.lock:
+                if queue.current_job and queue.current_job.albums and queue.current_job.albums[0] is prev_album:
+                    queue.current_job.albums.pop(0)
+                queue._save_queue_state()
+            prev_album = None
+
         while queue.paused and not queue.cancel_requested and queue.running:
             time.sleep(1.0)
 
@@ -153,7 +282,7 @@ def process_download_job(queue: Any, job: DownloadJob):
                 chat_id,
                 f"🛑 <b>Descarga cancelada a petición del usuario.</b>\n"
                 f"• <b>Tarea:</b> {job.title}\n"
-                f"• <b>Álbumes procesados antes de cancelar:</b> {idx - 1}/{total_albums}",
+                f"• <b>Álbumes procesados antes de cancelar:</b> {idx}/{total_albums}",
                 descargas_thread_id,
             )
             break
@@ -161,7 +290,14 @@ def process_download_job(queue: Any, job: DownloadJob):
             break
 
         with queue.lock:
-            queue.active_details = f"[{idx}/{total_albums}] {album.artist_name} - {album.album_name}"
+            if not job.albums:
+                break
+            album = job.albums[0]
+            prev_album = album
+            idx += 1
+            official_tracks: List[Dict[str, Any]] = []
+            total_rem = len(job.albums)
+            queue.active_details = f"[{idx}/{idx + total_rem - 1}] {album.artist_name} - {album.album_name}"
 
         if not is_single_release and idx <= len(batch_items):
             batch_items[idx - 1]["status"] = "downloading"
@@ -199,6 +335,11 @@ def process_download_job(queue: Any, job: DownloadJob):
             ]
 
         if existing_album:
+            if getattr(job, "is_secondary", False):
+                logger.info("⏭️ [Cola Secundaria] Álbum '%s' ya existe en Navidrome. Omitiendo.", album.album_name)
+                skipped_count += 1
+                _mark_album_audited_complete(queue, album, job)
+                continue
             nav_tracks = []
             try:
                 nav_tracks = queue.navidrome.get_album_tracks(existing_album["id"])
@@ -235,16 +376,7 @@ def process_download_job(queue: Any, job: DownloadJob):
                         item_type.lower(), album.album_name, present_count, len(official_tracks)
                     )
                     skipped_count += 1
-                    if getattr(queue, "state_tracker", None):
-                        queue.state_tracker.mark_audited_complete(album.album_name, album.artist_name)
-                        if "Nocturno:" in (job.title or ""):
-                            try:
-                                orig_part = job.title.split("Nocturno:", 1)[1].strip()
-                                if " — " in orig_part:
-                                    o_art, o_alb = orig_part.split(" — ", 1)
-                                    queue.state_tracker.mark_audited_complete(o_alb.strip(), o_art.strip())
-                            except Exception:
-                                pass
+                    _mark_album_audited_complete(queue, album, job)
                     resolved_titles = [trk.get("title", "") if isinstance(trk, dict) else str(trk) for trk in official_tracks]
                     queue._clean_playlist_for_resolved_items(job, resolved_titles=resolved_titles, album_name=album.album_name)
                     if not is_single_release and idx <= len(batch_items):
@@ -273,16 +405,18 @@ def process_download_job(queue: Any, job: DownloadJob):
                     if len(missing_indices) > 10:
                         missing_preview += f" y {len(missing_indices) - 10} más"
 
-                    queue._send_reply(
-                        chat_id,
-                        f"💿 <b>[{idx}/{total_albums}] {item_type} parcial en biblioteca:</b>\n"
-                        f"• <b>{album.artist_name}</b> — <i>{album.album_name}</i>\n"
-                        f"✨ <i>Detectadas {present_count}/{len(official_tracks)} pistas en Navidrome.</i>\n"
-                        f"📥 <b>Descargando {len(missing_indices)} pistas faltantes:</b>\n"
-                        f"• <i>{missing_preview}</i>\n"
-                        f"• <b>Destino:</b> <code>{queue.win_dest}\\{folder_name}</code>",
-                        descargas_thread_id,
-                    )
+                    init_msg_id = None
+                    if not (is_single_release and job.status_msg_id):
+                        init_msg_id = queue._send_reply(
+                            chat_id,
+                            f"💿 <b>[{idx}/{total_albums}] {item_type} parcial en biblioteca:</b>\n"
+                            f"• <b>{album.artist_name}</b> — <i>{album.album_name}</i>\n"
+                            f"✨ <i>Detectadas {present_count}/{len(official_tracks)} pistas en Navidrome.</i>\n"
+                            f"📥 <b>Descargando {len(missing_indices)} pistas faltantes:</b>\n"
+                            f"• <i>{missing_preview}</i>\n"
+                            f"• <b>Destino:</b> <code>{queue.win_dest}\\{folder_name}</code>",
+                            descargas_thread_id,
+                        )
 
                     streamer = AlbumProgressStreamer(
                         queue=queue,
@@ -292,7 +426,7 @@ def process_download_job(queue: Any, job: DownloadJob):
                         tracks=official_tracks,
                         dest_folder=f"{queue.win_dest}\\{folder_name}",
                         missing_indices=set(missing_indices),
-                        initial_msg_id=(job.status_msg_id if is_single_release else None),
+                        initial_msg_id=(job.status_msg_id if is_single_release else init_msg_id),
                     )
                     streamer.start()
                     queue.downloader.progress_callback = streamer.handle_progress
@@ -310,81 +444,29 @@ def process_download_job(queue: Any, job: DownloadJob):
                     if ok:
                         ok_count += 1
                         queue.consecutive_block_errors = 0
-                        if getattr(queue, "state_tracker", None):
-                            queue.state_tracker.mark_audited_complete(album.album_name, album.artist_name)
+                        _mark_album_audited_complete(queue, album, job)
+                        resolved_titles = [trk.get("title", "") if isinstance(trk, dict) else str(trk) for trk in getattr(album, "tracks", [])]
+                        queue._clean_playlist_for_resolved_items(job, resolved_titles=resolved_titles, album_name=album.album_name)
                         actual_folder = Path(err) if (err and Path(err).is_dir()) else target_folder
                         queue._send_album_rich_notification(chat_id, anadidos_thread_id, album, actual_folder)
                         if not is_single_release and idx <= len(batch_items):
                             batch_items[idx - 1]["status"] = "done"
                             _update_batch_progress(batch_items[idx - 1]["name"])
-                        queue._send_reply(
-                            chat_id,
-                            f"📥 <b>[{idx}/{total_albums}] Pistas faltantes descargadas con éxito:</b>\n"
-                            f"• <b>{album.artist_name}</b> — <i>{album.album_name}</i>\n"
-                            f"• Descargadas <b>{len(missing_indices)}</b> pistas faltantes.",
-                            descargas_thread_id,
-                        )
+                        if not getattr(queue, "bot_token", None):
+                            queue._send_reply(
+                                chat_id,
+                                f"📥 <b>[{idx}/{total_albums}] Pistas faltantes descargadas con éxito:</b>\n"
+                                f"• <b>{album.artist_name}</b> — <i>{album.album_name}</i>\n"
+                                f"• Descargadas <b>{len(missing_indices)}</b> pistas faltantes.",
+                                descargas_thread_id,
+                            )
                     else:
                         failed_count += 1
                         failed_albums.append(album)
-                        if getattr(queue, "state_tracker", None):
-                            queue.state_tracker.record_failed_item(
-                                name=album.album_name,
-                                artist=album.artist_name,
-                                url=album.url,
-                                reason=str(err),
-                            )
-                            orig_name = getattr(album, "original_album_name", None)
-                            if orig_name and orig_name != album.album_name:
-                                queue.state_tracker.record_failed_item(
-                                    name=orig_name,
-                                    artist=album.artist_name,
-                                    url=album.url,
-                                    reason=str(err),
-                                )
-                            if "Nocturno:" in (job.title or ""):
-                                try:
-                                    orig_part = job.title.split("Nocturno:", 1)[1].strip()
-                                    if " — " in orig_part:
-                                        o_art, o_alb = orig_part.split(" — ", 1)
-                                        queue.state_tracker.record_failed_item(
-                                            name=o_alb.strip(),
-                                            artist=o_art.strip(),
-                                            url=album.url,
-                                            reason=str(err),
-                                        )
-                                except Exception:
-                                    pass
-                        err_str = str(err).lower()
-                        if any(w in err_str for w in ["bloqueo temporal", "bot", "sign in", "confirm you’re not a bot", "video unavailable", "rate-limited"]):
-                            queue.consecutive_block_errors += 1
-                        else:
-                            queue.consecutive_block_errors = 0
-
-                        logger.error("Error descargando pistas faltantes de '%s': %s", album.album_name, err)
-                        if not is_single_release and idx <= len(batch_items):
-                            batch_items[idx - 1]["status"] = "failed"
-                            _update_batch_progress(batch_items[idx - 1]["name"])
-                            queue._send_reply(
-                                chat_id,
-                                f"⚠️ <b>[{idx}/{total_albums}] Error descargando pistas faltantes:</b>\n"
-                                f"• <b>{album.artist_name}</b> — <i>{album.album_name}</i>\n"
-                                f"• <i>{err}</i>",
-                                descargas_thread_id,
-                            )
-
-                        if queue.consecutive_block_errors >= 3:
-                            logger.warning("Circuit breaker activado: 3 fallos consecutivos por posible bloqueo de YouTube. Pausando cola.")
-                            queue.paused = True
-                            qsize = queue.queue.qsize() + (total_albums - idx)
-                            queue._send_reply(
-                                chat_id,
-                                f"🛑 <b>Cola pausada por protección (Circuit Breaker):</b>\n"
-                                f"• Se detectaron <b>3 fallos consecutivos</b> por posible bloqueo o restricción de YouTube.\n"
-                                f"• Se <b>pausó la cola automáticamente</b> para no quemar tus cuentas ni prolongar bloqueos ({qsize} tareas en espera retenidas).\n"
-                                f"💡 <i>Espera unos minutos o renueva cookies, luego usa <code>/reanudar</code> para continuar.</i>",
-                                descargas_thread_id,
-                            )
+                        if _handle_album_failure(
+                            queue, album, job, err, chat_id, descargas_thread_id,
+                            idx, total_albums, is_single_release, item_type, batch_items, _update_batch_progress
+                        ):
                             break
                     continue
             else:
@@ -401,8 +483,7 @@ def process_download_job(queue: Any, job: DownloadJob):
                 if is_single or (nav_cnt >= 8 and max_trkn <= nav_cnt and not has_missing_gaps):
                     logger.info("El %s '%s' de '%s' ya existe completo en Navidrome (ID: %s, %d pistas). Omitiendo.", item_type.lower(), album.album_name, album.artist_name, existing_album.get("id"), nav_cnt)
                     skipped_count += 1
-                    if getattr(queue, "state_tracker", None):
-                        queue.state_tracker.mark_audited_complete(album.album_name, album.artist_name)
+                    _mark_album_audited_complete(queue, album, job)
                     resolved_titles = [trk.get("title", "") if isinstance(trk, dict) else str(trk) for trk in getattr(album, "tracks", [])]
                     queue._clean_playlist_for_resolved_items(job, resolved_titles=resolved_titles, album_name=album.album_name)
                     if not is_single_release and idx <= len(batch_items):
@@ -438,6 +519,13 @@ def process_download_job(queue: Any, job: DownloadJob):
         if not existing_disk_folder and queue.downloader.library_dir:
             clean_target_album = queue.downloader.sanitize_name(album.album_name).lower()
             clean_target_artist = queue.downloader.sanitize_name(album.artist_name)
+            def _norm_folder(s: str) -> str:
+                s = re.sub(r"^\[\d{4}\]\s*-\s*", "", s or "").strip().lower()
+                s = re.sub(r"[\"'“”‘’`_]", " ", s)
+                s = re.sub(r"[^\w\s]", " ", s)
+                return " ".join(s.split())
+
+            norm_target_album = _norm_folder(clean_target_album)
             candidate_categories = ["General", "J-Music", "Compilaciones", "Soundtracks/Worldwide", "Soundtracks/J-Music", ""]
             for cat in candidate_categories:
                 cat_dir = (queue.downloader.library_dir / cat) if cat else queue.downloader.library_dir
@@ -448,7 +536,7 @@ def process_download_job(queue: Any, job: DownloadJob):
                     for sub in artist_dir.iterdir():
                         if sub.is_dir():
                             sub_clean = re.sub(r"^\[\d{4}\]\s*-\s*", "", sub.name).strip().lower()
-                            if sub_clean == clean_target_album or sub.name.lower() == clean_target_album:
+                            if sub_clean == clean_target_album or sub.name.lower() == clean_target_album or (norm_target_album and _norm_folder(sub.name) == norm_target_album):
                                 existing_disk_folder = sub
                                 cat_win = f"\\{cat}" if cat else ""
                                 disk_path_str = f"{queue.win_dest}{cat_win}\\{artist_dir.name}\\{sub.name}".replace("/", "\\")
@@ -457,6 +545,11 @@ def process_download_job(queue: Any, job: DownloadJob):
                     break
 
         if existing_disk_folder:
+            if getattr(job, "is_secondary", False):
+                logger.info("⏭️ [Cola Secundaria] Álbum '%s' ya existe en disco (%s). Omitiendo.", album.album_name, existing_disk_folder.name)
+                skipped_count += 1
+                _mark_album_audited_complete(queue, album, job)
+                continue
             is_valid, track_count, status_msg = queue.downloader.verify_album_integrity(existing_disk_folder)
 
             disk_files = [
@@ -514,15 +607,17 @@ def process_download_job(queue: Any, job: DownloadJob):
                     if len(missing_disk_indices) > 10:
                         missing_preview += f" y {len(missing_disk_indices) - 10} más"
 
-                    queue._send_reply(
-                        chat_id,
-                        f"📁 <b>[{idx}/{total_albums}] {item_type} parcial en disco:</b>\n"
-                        f"• <b>{album.artist_name}</b> — <i>{album.album_name}</i>\n"
-                        f"📥 <b>Descargando {len(missing_disk_indices)} pistas faltantes:</b>\n"
-                        f"• <i>{missing_preview}</i>\n"
-                        f"• <b>Carpeta:</b> <code>{disk_path_str}</code>",
-                        descargas_thread_id,
-                    )
+                    init_msg_id = None
+                    if not (is_single_release and job.status_msg_id):
+                        init_msg_id = queue._send_reply(
+                            chat_id,
+                            f"📁 <b>[{idx}/{total_albums}] {item_type} parcial en disco:</b>\n"
+                            f"• <b>{album.artist_name}</b> — <i>{album.album_name}</i>\n"
+                            f"📥 <b>Descargando {len(missing_disk_indices)} pistas faltantes:</b>\n"
+                            f"• <i>{missing_preview}</i>\n"
+                            f"• <b>Carpeta:</b> <code>{disk_path_str}</code>",
+                            descargas_thread_id,
+                        )
 
                     streamer = AlbumProgressStreamer(
                         queue=queue,
@@ -532,7 +627,7 @@ def process_download_job(queue: Any, job: DownloadJob):
                         tracks=official_tracks_disk,
                         dest_folder=f"{queue.win_dest}\\{folder_name}",
                         missing_indices=set(missing_disk_indices),
-                        initial_msg_id=(job.status_msg_id if is_single_release else None),
+                        initial_msg_id=(job.status_msg_id if is_single_release else init_msg_id),
                     )
                     streamer.start()
                     queue.downloader.progress_callback = streamer.handle_progress
@@ -550,47 +645,30 @@ def process_download_job(queue: Any, job: DownloadJob):
                     if ok:
                         ok_count += 1
                         queue.consecutive_block_errors = 0
-                        if getattr(queue, "state_tracker", None):
-                            queue.state_tracker.mark_audited_complete(album.album_name, album.artist_name)
+                        _mark_album_audited_complete(queue, album, job)
+                        resolved_titles = [trk.get("title", "") if isinstance(trk, dict) else str(trk) for trk in getattr(album, "tracks", [])]
+                        queue._clean_playlist_for_resolved_items(job, resolved_titles=resolved_titles, album_name=album.album_name)
                         actual_folder = Path(err) if (err and Path(err).is_dir()) else existing_disk_folder
                         queue._send_album_rich_notification(chat_id, anadidos_thread_id, album, actual_folder)
                         if not is_single_release and idx <= len(batch_items):
                             batch_items[idx - 1]["status"] = "done"
                             _update_batch_progress(batch_items[idx - 1]["name"])
-                        queue._send_reply(
-                            chat_id,
-                            f"📥 <b>[{idx}/{total_albums}] Pistas faltantes descargadas con éxito:</b>\n"
-                            f"• <b>{album.artist_name}</b> — <i>{album.album_name}</i>\n"
-                            f"• Descargadas <b>{len(missing_disk_indices)}</b> pistas faltantes.",
-                            descargas_thread_id,
-                        )
+                        if not getattr(queue, "bot_token", None):
+                            queue._send_reply(
+                                chat_id,
+                                f"📥 <b>[{idx}/{total_albums}] Pistas faltantes descargadas con éxito:</b>\n"
+                                f"• <b>{album.artist_name}</b> — <i>{album.album_name}</i>\n"
+                                f"• Descargadas <b>{len(missing_disk_indices)}</b> pistas faltantes.",
+                                descargas_thread_id,
+                            )
                     else:
                         failed_count += 1
                         failed_albums.append(album)
-                        if getattr(queue, "state_tracker", None):
-                            queue.state_tracker.record_failed_item(
-                                name=album.album_name,
-                                artist=album.artist_name,
-                                url=album.url,
-                                reason=str(err),
-                            )
-                        err_str = str(err).lower()
-                        if any(w in err_str for w in ["bloqueo temporal", "bot", "sign in", "confirm you’re not a bot", "video unavailable", "rate-limited"]):
-                            queue.consecutive_block_errors += 1
-                        else:
-                            queue.consecutive_block_errors = 0
-
-                        logger.error("Error descargando pistas faltantes de '%s': %s", album.album_name, err)
-                        if not is_single_release and idx <= len(batch_items):
-                            batch_items[idx - 1]["status"] = "failed"
-                            _update_batch_progress(batch_items[idx - 1]["name"])
-                            queue._send_reply(
-                                chat_id,
-                                f"⚠️ <b>[{idx}/{total_albums}] Error descargando pistas faltantes:</b>\n"
-                                f"• <b>{album.artist_name}</b> — <i>{album.album_name}</i>\n"
-                                f"• <i>{err}</i>",
-                                descargas_thread_id,
-                            )
+                        if _handle_album_failure(
+                            queue, album, job, err, chat_id, descargas_thread_id,
+                            idx, total_albums, is_single_release, item_type, batch_items, _update_batch_progress
+                        ):
+                            break
                     continue
             else:
                 if is_valid and (is_single or (not disk_has_gaps and track_count >= 1)):
@@ -599,11 +677,8 @@ def process_download_job(queue: Any, job: DownloadJob):
         if already_on_disk:
             logger.info("El %s '%s' ya existe e íntegro en disco (%d pistas). Omitiendo.", item_type.lower(), album.album_name, track_count)
             skipped_count += 1
-            if queue.navidrome:
-                try:
-                    queue.navidrome.start_scan(full_scan=False)
-                except Exception:
-                    pass
+            needs_navidrome_scan = True
+            _mark_album_audited_complete(queue, album, job)
             resolved_titles = [trk.get("title", "") if isinstance(trk, dict) else str(trk) for trk in getattr(album, "tracks", [])]
             queue._clean_playlist_for_resolved_items(job, resolved_titles=resolved_titles, album_name=album.album_name)
             if not is_single_release and idx <= len(batch_items):
@@ -629,8 +704,9 @@ def process_download_job(queue: Any, job: DownloadJob):
 
         # 3. Real full download
         logger.info("Downloading %s %d/%d: '%s' by '%s'", item_type.lower(), idx, total_albums, album.album_name, album.artist_name)
+        init_msg_id = None
         if not is_single_release:
-            queue._send_reply(
+            init_msg_id = queue._send_reply(
                 chat_id,
                 f"💿 <b>[{idx}/{total_albums}] Descargando {item_type.lower()}:</b>\n"
                 f"• <b>{album.artist_name}</b> — <i>{album.album_name}</i>\n"
@@ -655,14 +731,18 @@ def process_download_job(queue: Any, job: DownloadJob):
             album=album,
             tracks=official_tracklist,
             dest_folder=f"{queue.win_dest}\\{folder_name}",
-            initial_msg_id=(job.status_msg_id if is_single_release else None),
+            initial_msg_id=(job.status_msg_id if is_single_release else init_msg_id),
         )
         streamer.start()
         queue.downloader.progress_callback = streamer.handle_progress
         success = False
         err = "Error desconocido"
+        cached_official_titles = [t.get("title", "") for t in official_tracks if t.get("title")] if official_tracks else None
         try:
-            success, err = queue.downloader.download_album(album)
+            if cached_official_titles:
+                success, err = queue.downloader.download_album(album, official_tracklist=cached_official_titles)
+            else:
+                success, err = queue.downloader.download_album(album)
         except Exception as exc:
             logger.error("Excepción al descargar álbum '%s': %s", album.album_name, exc, exc_info=True)
             err = f"Fallo de descarga/disco: {exc}"
@@ -673,67 +753,27 @@ def process_download_job(queue: Any, job: DownloadJob):
         if success:
             ok_count += 1
             queue.consecutive_block_errors = 0
-            if getattr(queue, "state_tracker", None):
-                queue.state_tracker.mark_audited_complete(album.album_name, album.artist_name)
+            _mark_album_audited_complete(queue, album, job)
+            resolved_titles = [trk.get("title", "") if isinstance(trk, dict) else str(trk) for trk in getattr(album, "tracks", [])]
+            queue._clean_playlist_for_resolved_items(job, resolved_titles=resolved_titles, album_name=album.album_name)
             actual_folder = Path(err) if (err and Path(err).is_dir()) else target_folder
             queue._send_album_rich_notification(chat_id, anadidos_thread_id, album, actual_folder)
             if not is_single_release and idx <= len(batch_items):
                 batch_items[idx - 1]["status"] = "done"
                 _update_batch_progress(batch_items[idx - 1]["name"])
-            queue._send_reply(
-                chat_id,
-                f"📥 <b>[{idx}/{total_albums}] {item_type} descargado con éxito:</b>\n"
-                f"• <b>{album.artist_name}</b> — <i>{album.album_name}</i>",
-                descargas_thread_id,
-            )
         else:
             failed_count += 1
             failed_albums.append(album)
-            if getattr(queue, "state_tracker", None):
-                queue.state_tracker.record_failed_item(
-                    name=album.album_name,
-                    artist=album.artist_name,
-                    url=album.url,
-                    reason=str(err),
-                )
-            err_str = str(err).lower()
-            if any(w in err_str for w in ["bloqueo temporal", "bot", "sign in", "confirm you’re not a bot", "video unavailable", "rate-limited"]):
-                queue.consecutive_block_errors += 1
-            else:
-                queue.consecutive_block_errors = 0
-
-            logger.error("Error downloading %s '%s': %s", item_type.lower(), album.album_name, err)
-            if not is_single_release and idx <= len(batch_items):
-                batch_items[idx - 1]["status"] = "failed"
-                _update_batch_progress(batch_items[idx - 1]["name"])
-                queue._send_reply(
-                    chat_id,
-                    f"⚠️ <b>[{idx}/{total_albums}] Error descargando {item_type.lower()}:</b>\n"
-                    f"• <b>{album.artist_name}</b> — <i>{album.album_name}</i>\n"
-                    f"• <i>{err}</i>",
-                    descargas_thread_id,
-                )
-
-            if queue.consecutive_block_errors >= 3:
-                logger.warning("Circuit breaker activado: 3 fallos consecutivos por posible bloqueo de YouTube. Pausando cola.")
-                queue.paused = True
-                qsize = queue.queue.qsize() + (total_albums - idx)
-                queue._send_reply(
-                    chat_id,
-                    f"🛑 <b>Cola pausada por protección (Circuit Breaker):</b>\n"
-                    f"• Se detectaron <b>3 fallos consecutivos</b> por posible bloqueo o restricción de YouTube.\n"
-                    f"• Se <b>pausó la cola automáticamente</b> para no quemar tus cuentas ni prolongar bloqueos ({qsize} tareas en espera retenidas).\n"
-                    f"💡 <i>Espera unos minutos o renueva cookies, luego usa <code>/reanudar</code> para continuar.</i>",
-                    descargas_thread_id,
-                )
+            if _handle_album_failure(
+                queue, album, job, err, chat_id, descargas_thread_id,
+                idx, total_albums, is_single_release, item_type, batch_items, _update_batch_progress
+            ):
                 break
 
         with queue.lock:
-            if queue.current_job and idx < len(job.albums):
-                queue.current_job.albums = job.albums[idx:]
-                queue._save_queue_state()
+            queue._save_queue_state()
 
-    for t_idx, track in enumerate(job.tracks, 1):
+    for t_idx, track in enumerate(original_tracks, 1):
         while queue.paused and not queue.cancel_requested and queue.running:
             time.sleep(1.0)
 
@@ -753,7 +793,7 @@ def process_download_job(queue: Any, job: DownloadJob):
         with queue.lock:
             queue.active_details = f"[Pista {t_idx}/{total_tracks}] {track.artist} - {track.title}"
 
-        item_batch_idx = len(job.albums) + t_idx - 1
+        item_batch_idx = total_albums + t_idx - 1
         if not is_single_release and item_batch_idx < len(batch_items):
             batch_items[item_batch_idx]["status"] = "downloading"
             _update_batch_progress(batch_items[item_batch_idx]["name"])
@@ -812,11 +852,7 @@ def process_download_job(queue: Any, job: DownloadJob):
 
         if on_disk:
             skipped_count += 1
-            if queue.navidrome:
-                try:
-                    queue.navidrome.start_scan(full_scan=False)
-                except Exception:
-                    pass
+            needs_navidrome_scan = True
             queue._clean_playlist_for_resolved_items(job, resolved_titles=[track.title])
             logger.info("La pista '%s' ya existe en _Singles en disco. Omitiendo.", track.title)
             if not is_single_release and item_batch_idx < len(batch_items):
@@ -885,8 +921,8 @@ def process_download_job(queue: Any, job: DownloadJob):
                 )
 
         with queue.lock:
-            if queue.current_job and t_idx < len(job.tracks):
-                queue.current_job.tracks = job.tracks[t_idx:]
+            if queue.current_job:
+                queue.current_job.tracks = original_tracks[t_idx:]
                 queue._save_queue_state()
 
     if not is_single_release:
@@ -928,7 +964,7 @@ def process_download_job(queue: Any, job: DownloadJob):
             reply_markup=retry_markup,
         )
 
-    if queue.navidrome:
+    if queue.navidrome and (ok_count > 0 or needs_navidrome_scan):
         try:
             queue.navidrome.start_scan(full_scan=False)
             logger.info("Triggered Navidrome library scan after completing download job.")

@@ -27,6 +27,7 @@ class ResolvedAlbum:
     nav_present_tracks: int = 0
     nav_total_tracks: int = 0
     year: Optional[str] = None
+    original_album_name: Optional[str] = None
 
 
 @dataclass
@@ -78,6 +79,7 @@ class DownloadJob:
     tracks: List[ResolvedTrack] = field(default_factory=list)
     source_desc: str = ""
     status_msg_id: Optional[int] = None
+    is_secondary: bool = False
 
 
 

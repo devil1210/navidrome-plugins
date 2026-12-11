@@ -99,6 +99,7 @@ def run_job_from_stdin(script_dir: Path):
         title=raw.get("title", ""),
         source_desc=raw.get("source_desc", ""),
         status_msg_id=raw.get("status_msg_id"),
+        is_secondary=bool(raw.get("is_secondary", False)),
         albums=albums,
         tracks=tracks,
     )
