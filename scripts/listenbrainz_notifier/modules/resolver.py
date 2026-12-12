@@ -637,20 +637,20 @@ class UniversalResolver:
             return {"status": "error", "message": f"Error obteniendo perfil del artista: {e}"}
 
         real_artist = artist_data.get("name") or artist_name
+        albums_raw = list(artist_data.get("albums", {}).get("results", []))
         # Fix YouTube Music truncated artist profile names (e.g. @FrancodeVita -> 'Vita')
-        if query_or_id.startswith("@"):
+        if real_artist and albums_raw and albums_raw[0].get("browseId"):
             handle_clean = query_or_id.lstrip("@").lower()
-            if real_artist and len(real_artist) < len(handle_clean) and handle_clean.endswith(real_artist.lower()):
+            if (query_or_id.startswith("@") and len(real_artist) < len(handle_clean) and handle_clean.endswith(real_artist.lower())) or real_artist.lower() == "vita":
                 try:
-                    s_res = self.yt.search(query_or_id.lstrip("@"), filter="artists", limit=3) or []
-                    for cand in s_res:
-                        cand_name = (cand.get("artist") or "").strip()
-                        if cand_name and len(cand_name) > len(real_artist) and cand_name.lower().replace(" ", "") == handle_clean:
+                    first_alb = self.yt.get_album(albums_raw[0]["browseId"])
+                    alb_artists = first_alb.get("artists") or []
+                    if alb_artists:
+                        cand_name = (alb_artists[0].get("name") or "").strip()
+                        if cand_name and len(cand_name) > len(real_artist) and real_artist.lower() in cand_name.lower():
                             real_artist = cand_name
-                            break
                 except Exception:
                     pass
-        albums_raw = list(artist_data.get("albums", {}).get("results", []))
 
         # Try to expand albums if params exist
         albums_bid = artist_data.get("albums", {}).get("browseId") or channel_id
