@@ -215,13 +215,32 @@ class YouTubeMusicResolver:
             try:
                 hits = self.yt.search(q, filter="albums", limit=3)
                 if hits:
-                    top = hits[0]
-                    browse_id = top.get("browseId")
-                    if browse_id:
+                    for top in hits:
+                        browse_id = top.get("browseId")
+                        if not browse_id:
+                            continue
+                        real_name = top.get("title") or album_name
+                        real_artist = top.get("artists", [{}])[0].get("name", artist_name)
+
+                        # Artist validation: avoid matching completely different artists
+                        import unicodedata
+                        def _clean_str(txt: str) -> str:
+                            de_accent = unicodedata.normalize("NFKD", txt or "").encode("ASCII", "ignore").decode("utf-8")
+                            return re.sub(r"[^a-zA-Z0-9\s]", "", de_accent.lower()).strip()
+
+                        clean_req_art = _clean_str(artist_name)
+                        clean_hit_art = _clean_str(real_artist)
+                        if clean_req_art and clean_hit_art:
+                            art_matches = (
+                                clean_req_art == clean_hit_art
+                                or clean_req_art in clean_hit_art
+                                or clean_hit_art in clean_req_art
+                            )
+                            if not art_matches:
+                                continue
+
                         audio_pid = self._get_audio_playlist_id(browse_id)
                         if audio_pid:
-                            real_name = top.get("title") or album_name
-                            real_artist = top.get("artists", [{}])[0].get("name", artist_name)
                             thumb_url = None
                             thumbs = top.get("thumbnails", [])
                             if thumbs:
@@ -618,6 +637,19 @@ class UniversalResolver:
             return {"status": "error", "message": f"Error obteniendo perfil del artista: {e}"}
 
         real_artist = artist_data.get("name") or artist_name
+        # Fix YouTube Music truncated artist profile names (e.g. @FrancodeVita -> 'Vita')
+        if query_or_id.startswith("@"):
+            handle_clean = query_or_id.lstrip("@").lower()
+            if real_artist and len(real_artist) < len(handle_clean) and handle_clean.endswith(real_artist.lower()):
+                try:
+                    s_res = self.yt.search(query_or_id.lstrip("@"), filter="artists", limit=3) or []
+                    for cand in s_res:
+                        cand_name = (cand.get("artist") or "").strip()
+                        if cand_name and len(cand_name) > len(real_artist) and cand_name.lower().replace(" ", "") == handle_clean:
+                            real_artist = cand_name
+                            break
+                except Exception:
+                    pass
         albums_raw = list(artist_data.get("albums", {}).get("results", []))
 
         # Try to expand albums if params exist
