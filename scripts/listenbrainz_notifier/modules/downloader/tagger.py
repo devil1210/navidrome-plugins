@@ -532,6 +532,14 @@ def process_album_metadata(
                 if m_year:
                     mp4["©day"] = [m_year.group(1)]
 
+            if "©day" in mp4 and mp4["©day"] and "----:com.apple.iTunes:ORIGINALDATE" not in mp4:
+                try:
+                    mp4["----:com.apple.iTunes:ORIGINALDATE"] = [
+                        MP4FreeForm(str(mp4["©day"][0]).encode("utf-8"))
+                    ]
+                except Exception:
+                    pass
+
             if genre:
                 mp4["©gen"] = [genre]
             elif "©gen" not in mp4 or not mp4["©gen"] or mp4["©gen"] == ["Music"]:
