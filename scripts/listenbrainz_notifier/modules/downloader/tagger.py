@@ -366,14 +366,25 @@ def quick_metadata_lookup(title: str, artist: str) -> Optional[Dict[str, Any]]:
         with urllib.request.urlopen(req, timeout=3) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             target_artist = artist.lower().strip()
+            norm_title = re.sub(r"[^\w\s]", " ", clean_title.lower()).strip()
+            title_words = [w for w in norm_title.split() if len(w) >= 2]
             matched = None
             for r in data.get("results", []):
                 r_artist = (r.get("artistName") or "").lower().strip()
                 if not r_artist or not target_artist:
                     continue
-                if r_artist == target_artist or re.search(rf"(?<!\w){re.escape(target_artist)}(?!\w)", r_artist):
-                    matched = r
-                    break
+                artist_ok = r_artist == target_artist or re.search(rf"(?<!\w){re.escape(target_artist)}(?!\w)", r_artist)
+                if not artist_ok:
+                    continue
+                r_text = re.sub(
+                    r"[^\w\s]",
+                    " ",
+                    f"{r.get('collectionName') or ''} {r.get('trackName') or ''}".lower(),
+                )
+                if title_words and not all(re.search(rf"(?<!\w){re.escape(w)}(?!\w)", r_text) for w in title_words):
+                    continue
+                matched = r
+                break
             if matched:
                 result = {
                     "genre": matched.get("primaryGenreName"),
