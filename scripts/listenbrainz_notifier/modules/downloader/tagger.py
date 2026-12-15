@@ -410,9 +410,13 @@ def split_artists(raw: Union[str, List[str]]) -> List[str]:
     if not raw:
         return []
     if isinstance(raw, list):
-        result = []
-        for x in raw:
-            result.extend(split_artists(x))
+        result: List[str] = []
+        seen_list = set()
+        for item in raw:
+            for artist in split_artists(item):
+                if artist and artist.lower() not in seen_list:
+                    seen_list.add(artist.lower())
+                    result.append(artist)
         return result
     s = str(raw).strip()
     if not s or s.lower() in KNOWN_MULTIWORD_ARTISTS:
@@ -433,7 +437,7 @@ def split_artists(raw: Union[str, List[str]]) -> List[str]:
             seen.add(p_clean.lower())
             cleaned.append(p_clean)
 
-    return cleaned if len(cleaned) > 1 else [clean_artist_token(cleaned_s)]
+    return cleaned if cleaned else [clean_artist_token(cleaned_s)]
 
 
 def process_album_metadata(
