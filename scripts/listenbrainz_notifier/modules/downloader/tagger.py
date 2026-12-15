@@ -357,20 +357,30 @@ def quick_metadata_lookup(title: str, artist: str) -> Optional[Dict[str, Any]]:
 
     result = None
     try:
-        clean_q = f"{title} {artist}".strip()
+        clean_title = re.sub(r"^(?:\[\d{4}\]\s*-\s*)", "", title).strip()
+        clean_title = re.sub(r"\s+\((?:single|ep)\)$", "", clean_title, flags=re.IGNORECASE).strip()
+        clean_q = f"{clean_title} {artist}".strip()
         q = urllib.parse.quote(clean_q)
-        url = f"https://itunes.apple.com/search?term={q}&entity=song&limit=1"
+        url = f"https://itunes.apple.com/search?term={q}&entity=song&limit=10"
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"})
         with urllib.request.urlopen(req, timeout=3) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-            if data.get("resultCount", 0) > 0:
-                r = data["results"][0]
+            target_artist = artist.lower().strip()
+            matched = None
+            for r in data.get("results", []):
+                r_artist = (r.get("artistName") or "").lower().strip()
+                if not r_artist or not target_artist:
+                    continue
+                if r_artist == target_artist or re.search(rf"(?<!\w){re.escape(target_artist)}(?!\w)", r_artist):
+                    matched = r
+                    break
+            if matched:
                 result = {
-                    "genre": r.get("primaryGenreName"),
-                    "release_date": r.get("releaseDate", "")[:10],
-                    "collection_name": r.get("collectionName"),
-                    "track_name": r.get("trackName"),
-                    "artist_name": r.get("artistName"),
+                    "genre": matched.get("primaryGenreName"),
+                    "release_date": matched.get("releaseDate", "")[:10],
+                    "collection_name": matched.get("collectionName"),
+                    "track_name": matched.get("trackName"),
+                    "artist_name": matched.get("artistName"),
                 }
     except Exception as e:
         logger.debug("Error en consulta rápida iTunes para '%s - %s': %s", artist, title, e)
